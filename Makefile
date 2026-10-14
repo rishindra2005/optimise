@@ -1,11 +1,11 @@
 NVCC ?= $(shell which nvcc 2>/dev/null || echo .venv/lib/python3.12/site-packages/nvidia/cu13/bin/nvcc)
 CUDA_ARCH ?= sm_89
-NVCC_FLAGS ?= -O3 -arch=$(CUDA_ARCH) -m64
+NVCC_FLAGS ?= -O3 -arch=$(CUDA_ARCH) -m64 -I.
 
 BENCHMARK_SRCS := $(wildcard benchmarks/*.cu)
 BENCHMARK_BINS := $(patsubst %.cu,%,$(BENCHMARK_SRCS))
 
-TOOL_SRCS := $(wildcard tools/*.cu)
+TOOL_SRCS := $(filter-out tools/profile_engine_breakdown.cu, $(wildcard tools/*.cu))
 TOOL_BINS := $(patsubst %.cu,%,$(TOOL_SRCS))
 
 ENGINE_LIB := src/libqwen35_sm89.so

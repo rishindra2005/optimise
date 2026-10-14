@@ -43,6 +43,9 @@ def run_benchmark():
     lib.qwen35_engine_benchmark_graph.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.qwen35_engine_benchmark_graph.restype = ctypes.c_float
 
+    lib.qwen35_engine_profile_breakdown.argtypes = [ctypes.c_void_p]
+    lib.qwen35_engine_profile_breakdown.restype = None
+
     batch_size = 16
     print(f"\n[1] Initializing Engine State for Batch Size B = {batch_size}...")
     t0 = time.time()
@@ -57,6 +60,9 @@ def run_benchmark():
     
     lib.qwen35_engine_decode_step(handle, tokens_ptr, None)
     print("    Decode step executed successfully without CPU/GPU sync errors.")
+
+    # Run Isolated Component Breakdown Profiling
+    lib.qwen35_engine_profile_breakdown(handle)
 
     # Run Warmup and 100 Consecutive Decode Steps
     num_steps = 100

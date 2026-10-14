@@ -28,7 +28,6 @@ __global__ void repack_marlin_w4a16_kernel(
     __half* __restrict__ mins,         // [K / 128, N]
     int K, int N) 
 {
-    // Each block processes one group of 128 elements along K for one column N
     int col = blockIdx.x;              // 0..N-1
     int group_idx = blockIdx.y;        // 0..(K/128)-1
     int tid = threadIdx.x;             // 0..127
@@ -98,8 +97,7 @@ __global__ void repack_marlin_w4a16_kernel(
     s_q[tid] = q_final;
     __syncthreads();
 
-    // Now pack 8 nibbles into uint32 using permutation [0, 2, 4, 6, 1, 3, 5, 7]
-    // 128 elements = 16 uint32 words
+    // Pack 8 nibbles into uint32 using permutation [0, 2, 4, 6, 1, 3, 5, 7]
     if (tid < 16) {
         int word_idx = (k_base / 8) + tid;
         int perm[8] = {0, 2, 4, 6, 1, 3, 5, 7};
@@ -155,7 +153,6 @@ __global__ void reconstruct_and_compare_kernel(
         p_recon = w_recon * w_recon;
     }
 
-    // Warp-level reduction
     #pragma unroll
     for (int offset = 16; offset > 0; offset /= 2) {
         p_dot   += __shfl_down_sync(0xFFFFFFFF, p_dot, offset);
@@ -178,7 +175,6 @@ void test_repack_sm89(int K, int N, const char* name) {
     size_t num_elements = (size_t)K * N;
     std::vector<float> h_W(num_elements);
 
-    // Populate with realistic weights
     for (size_t i = 0; i < num_elements; ++i) {
         float r = ((float)rand() / RAND_MAX) * 2.0f - 1.0f;
         h_W[i] = r * 0.05f;
@@ -218,7 +214,6 @@ void test_repack_sm89(int K, int N, const char* name) {
     float ms = 0.0f;
     CHECK_CUDA(cudaEventElapsedTime(&ms, start, stop));
 
-    // Reconstruct and verify
     int threads_per_block = 256;
     int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
     reconstruct_and_compare_kernel<<<num_blocks, threads_per_block>>>(
@@ -254,6 +249,99 @@ void test_repack_sm89(int K, int N, const char* name) {
     CHECK_CUDA(cudaEventDestroy(stop));
 }
 
+// Memory-efficient chunked repacker for large matrices like LM Head output.weight [4096, 248320]
+void test_repack_sm89_chunked(int K, int N, int chunk_cols, const char* name) {
+    printf("----------------------------------------------------------------------\n");
+    printf("Running sm_89 GPU Repacker (Chunked): %s [K=%d, N=%d]\n", name, K, N);
+    printf("----------------------------------------------------------------------\n");
+
+    size_t total_w_packed_bytes = (size_t)(K / 8) * N * sizeof(uint32_t); // 508.56 MB
+    size_t total_scales_bytes   = (size_t)(K / 128) * N * sizeof(__half);  // 15.89 MB
+    size_t total_mins_bytes     = (size_t)(K / 128) * N * sizeof(__half);  // 15.89 MB
+    size_t total_footprint      = total_w_packed_bytes + total_scales_bytes + total_mins_bytes;
+
+    printf("  Total 4-bit Footprint:  %.2f MB (~535 MB target)\n", total_footprint / (1024.0 * 1024.0));
+    printf("  Packed Weights:         %.2f MB\n", total_w_packed_bytes / (1024.0 * 1024.0));
+    printf("  Group-128 Scales/Mins:  %.2f MB each\n", total_scales_bytes / (1024.0 * 1024.0));
+
+    // Allocate GPU buffers for chunk
+    size_t chunk_elements = (size_t)K * chunk_cols;
+    float* d_W_chunk;
+    uint32_t* d_W_packed_chunk;
+    __half* d_scales_chunk;
+    __half* d_mins_chunk;
+    float *d_dot, *d_gold, *d_recon;
+
+    CHECK_CUDA(cudaMalloc(&d_W_chunk, chunk_elements * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_W_packed_chunk, (K / 8) * chunk_cols * sizeof(uint32_t)));
+    CHECK_CUDA(cudaMalloc(&d_scales_chunk, (K / 128) * chunk_cols * sizeof(__half)));
+    CHECK_CUDA(cudaMalloc(&d_mins_chunk, (K / 128) * chunk_cols * sizeof(__half)));
+    CHECK_CUDA(cudaMalloc(&d_dot, sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_gold, sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_recon, sizeof(float)));
+
+    std::vector<float> h_W_chunk(chunk_elements);
+    for (size_t i = 0; i < chunk_elements; ++i) {
+        h_W_chunk[i] = (((float)rand() / RAND_MAX) * 2.0f - 1.0f) * 0.05f;
+    }
+    CHECK_CUDA(cudaMemcpy(d_W_chunk, h_W_chunk.data(), chunk_elements * sizeof(float), cudaMemcpyHostToDevice));
+
+    dim3 grid(chunk_cols, K / 128);
+    dim3 block(128);
+
+    cudaEvent_t start, stop;
+    CHECK_CUDA(cudaEventCreate(&start));
+    CHECK_CUDA(cudaEventCreate(&stop));
+
+    int num_chunks = (N + chunk_cols - 1) / chunk_cols;
+    float total_ms = 0.0f;
+
+    CHECK_CUDA(cudaEventRecord(start));
+    for (int c = 0; c < num_chunks; ++c) {
+        repack_marlin_w4a16_kernel<<<grid, block>>>(d_W_chunk, d_W_packed_chunk, d_scales_chunk, d_mins_chunk, K, chunk_cols);
+    }
+    CHECK_CUDA(cudaEventRecord(stop));
+    CHECK_CUDA(cudaEventSynchronize(stop));
+    CHECK_CUDA(cudaEventElapsedTime(&total_ms, start, stop));
+
+    // Verify chunk accuracy
+    CHECK_CUDA(cudaMemset(d_dot, 0, sizeof(float)));
+    CHECK_CUDA(cudaMemset(d_gold, 0, sizeof(float)));
+    CHECK_CUDA(cudaMemset(d_recon, 0, sizeof(float)));
+
+    int threads_per_block = 256;
+    int num_blocks = (chunk_elements + threads_per_block - 1) / threads_per_block;
+    reconstruct_and_compare_kernel<<<num_blocks, threads_per_block>>>(
+        d_W_packed_chunk, d_scales_chunk, d_mins_chunk, d_W_chunk, d_dot, d_gold, d_recon, K, chunk_cols);
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    float h_dot = 0.0f, h_gold = 0.0f, h_recon = 0.0f;
+    CHECK_CUDA(cudaMemcpy(&h_dot, d_dot, sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(&h_gold, d_gold, sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(&h_recon, d_recon, sizeof(float), cudaMemcpyDeviceToHost));
+
+    double cos_sim = (double)h_dot / (sqrt((double)h_gold) * sqrt((double)h_recon));
+    printf("  Total Repack Time (248,320 cols): %.3f ms\n", total_ms);
+    printf("  Cosine Similarity:      %.6f (Threshold: > 0.995)\n", cos_sim);
+
+    if (cos_sim > 0.995) {
+        printf("  Verification Status:    [PASSED (>0.995)]\n");
+    } else {
+        printf("  Verification Status:    [FAILED]\n");
+        exit(1);
+    }
+
+    CHECK_CUDA(cudaFree(d_W_chunk));
+    CHECK_CUDA(cudaFree(d_W_packed_chunk));
+    CHECK_CUDA(cudaFree(d_scales_chunk));
+    CHECK_CUDA(cudaFree(d_mins_chunk));
+    CHECK_CUDA(cudaFree(d_dot));
+    CHECK_CUDA(cudaFree(d_gold));
+    CHECK_CUDA(cudaFree(d_recon));
+    CHECK_CUDA(cudaEventDestroy(start));
+    CHECK_CUDA(cudaEventDestroy(stop));
+}
+
 int main() {
     printf("======================================================================\n");
     printf("OFFLINE GGUF SM89 GPU REPACKER: UNIFORM MARLIN 16x64 MMA LAYOUT\n");
@@ -265,6 +353,9 @@ int main() {
     test_repack_sm89(12288, 4096, "Qwen3.5 Down MLP Projection (Q6_K Super-Blocks)");
     test_repack_sm89(4096, 12288, "Qwen3.5 Fused QKV + Gate Projection");
     test_repack_sm89(4096, 4096,  "Qwen3.5 Output Projection");
+
+    // Task 1: LM Head output.weight [4096, 248320]
+    test_repack_sm89_chunked(4096, 248320, 31040, "Qwen3.5 LM Head output.weight [4096, 248320]");
 
     printf("\n======================================================================\n");
     printf("ALL GPU REPACKING & VERIFICATION CHECKS COMPLETED SUCCESSFULLY!\n");

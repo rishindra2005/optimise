@@ -16,11 +16,19 @@ High-performance, bare-metal CUDA inference engine and micro-benchmarking suite 
   - `bench_layer_pipelining_l2_persistence`: L2 cache set-aside and activation persistence benchmark.
   - `bench_w4a16_ptx_cold_cache`: Single-cycle `lop3.b32` (0xEC) register-resident 4-bit to BF16 unpacking under cold cache conditions.
   - `bench_w4a16_splitk_36sm`: Split-K GEMM implementation optimized for 36 Streaming Multiprocessors (SMs).
+  - `bench_w4a16_128tile_gemm`: Double-buffered 128-column tile PTX W4A16 GEMM with padded shared memory to eliminate bank conflicts.
+  - `bench_w4a16_lm_head_argmax`: Fused in-register W4A16 vocabulary projection and block-argmax reduction.
+  - `bench_fused_epilogues_rmsnorm`: Vectorized uint4 (8 BF16 elements/thread) L2-resident RMSNorm.
+  - `bench_ssm_reg_cache`: Register-cached SSM state recurrent step.
 - **Repacking & Optimization Tools (`tools/`)**:
   - `repack_gguf_to_marlin.py`: Weight repacking script for Marlin format.
   - `repack_gguf_sm89.cu`: Fast GGUF weight transformation for sm_89 memory layouts.
   - `sweep_shapes.cu`: Performance sweep over M/N/K GEMM tiles.
   - `test_mma.cu`: Direct PTX MMA instruction testing (`mma.sync.aligned.m16n8k16.f32.bf16.bf16.f32`).
+  - `test_cp_async.cu`: Asynchronous copy testing (`cp.async`) into shared memory.
+  - `test_exact_argmax.cu` & `verify_argmax.py`: Bit-exact vocabulary argmax verification against PyTorch.
+  - `test_kernel_fast.cu` & `test_lm_head.cu`: Fast micro-tests for kernel latency and LM head throughput.
+  - `profile_engine_breakdown.cu`: Isolated component-by-component profiling breakdown.
 - **3D Bottleneck Profiling Suite**:
   - `gpu_bottleneck_3d_viz.html`: Interactive 3D visualization of hardware bottlenecks across batch sizes and context lengths.
   - `run_comprehensive_gpu_sweep.py` & `full_3d_experiment.py`: Automated grid-search profiling scripts.

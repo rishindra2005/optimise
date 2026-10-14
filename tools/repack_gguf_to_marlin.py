@@ -105,6 +105,7 @@ def repack_and_verify_all(gguf_path):
         ("blk.0.ffn_up.weight",    "FFN Up (Q4_K)", True),
         ("blk.0.ffn_down.weight",  "FFN Down (Q6_K)", True),
         ("blk.0.ssm_out.weight",   "SSM Output (Q4_K)", True),
+        ("output.weight",          "LM Head Output (Q6_K)", True),
     ]
 
     all_passed = True

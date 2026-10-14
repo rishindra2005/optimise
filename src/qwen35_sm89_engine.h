@@ -34,6 +34,9 @@ void qwen35_engine_decode_step(
 // Benchmarking step: runs captured cudaGraphExec_t directly on GPU
 float qwen35_engine_benchmark_graph(void* handle, int num_steps);
 
+// Detailed component breakdown profiler
+void qwen35_engine_profile_breakdown(void* handle);
+
 #ifdef __cplusplus
 }
 #endif

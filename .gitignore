@@ -23,17 +23,20 @@ profiles/*.nsys-rep
 src/*.so
 
 # Benchmark executable binaries
-benchmarks/bench_fused_gated_deltanet
-benchmarks/bench_fused_gqa_gate_paged
-benchmarks/bench_layer_pipelining_l2_persistence
-benchmarks/bench_w4a16_ptx_cold_cache
-benchmarks/bench_w4a16_splitk_36sm
+benchmarks/*
+!benchmarks/*.cu
+!benchmarks/*.h
+!benchmarks/*.py
+!benchmarks/*.md
+!benchmarks/.gitkeep
 
 # Tool executable binaries
-tools/test_kernel
-tools/repack_gguf_sm89
-tools/test_mma
-tools/sweep_shapes
+tools/*
+!tools/*.cu
+!tools/*.h
+!tools/*.py
+!tools/*.md
+!tools/.gitkeep
 
 # Archives
 *.tar.gz
