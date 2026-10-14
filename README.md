@@ -1,0 +1,87 @@
+# Bare-Metal Qwen3.5 CUDA Graph Inference Engine (sm_89 / AD106)
+
+High-performance, bare-metal CUDA inference engine and micro-benchmarking suite specifically optimized for Ada Lovelace architecture (`sm_89`, RTX 4060 Ti / AD106). Bypasses framework runtime overheads (PyTorch, vLLM, Ollama) by executing hybrid forward passes inside persistent `cudaGraphExec_t` instances with custom FP8/BF16/W4A16 Tensor Core kernels.
+
+---
+
+## Key Features
+
+- **Bare-Metal CUDA Graph Engine (`src/libqwen35_sm89.so`)**:
+  - Full C/C++ engine runtime interfacing via ctypes/C ABI.
+  - Zero Python-overhead forward pass inside a persistent CUDA Graph.
+  - Layer-level pipelining and L2 cache persistence targeting AD106 (32MB L2 cache).
+- **Custom sm_89 Tensor Core & Micro-benchmarks**:
+  - `bench_fused_gated_deltanet`: Fused SSM / DeltaNet recurrent state update kernel.
+  - `bench_fused_gqa_gate_paged`: Flash-decoding styled fused Grouped Query Attention with paged KV-cache and FP8 dequantization.
+  - `bench_layer_pipelining_l2_persistence`: L2 cache set-aside and activation persistence benchmark.
+  - `bench_w4a16_ptx_cold_cache`: Single-cycle `lop3.b32` (0xEC) register-resident 4-bit to BF16 unpacking under cold cache conditions.
+  - `bench_w4a16_splitk_36sm`: Split-K GEMM implementation optimized for 36 Streaming Multiprocessors (SMs).
+- **Repacking & Optimization Tools (`tools/`)**:
+  - `repack_gguf_to_marlin.py`: Weight repacking script for Marlin format.
+  - `repack_gguf_sm89.cu`: Fast GGUF weight transformation for sm_89 memory layouts.
+  - `sweep_shapes.cu`: Performance sweep over M/N/K GEMM tiles.
+  - `test_mma.cu`: Direct PTX MMA instruction testing (`mma.sync.aligned.m16n8k16.f32.bf16.bf16.f32`).
+- **3D Bottleneck Profiling Suite**:
+  - `gpu_bottleneck_3d_viz.html`: Interactive 3D visualization of hardware bottlenecks across batch sizes and context lengths.
+  - `run_comprehensive_gpu_sweep.py` & `full_3d_experiment.py`: Automated grid-search profiling scripts.
+
+---
+
+## Directory Structure
+
+```text
+.
+├── benchmarks/              # Micro-benchmarks for sm_89 kernels
+│   ├── bench_fused_gated_deltanet.cu
+│   ├── bench_fused_gqa_gate_paged.cu
+│   ├── bench_layer_pipelining_l2_persistence.cu
+│   ├── bench_w4a16_ptx_cold_cache.cu
+│   └── bench_w4a16_splitk_36sm.cu
+├── src/                     # Core inference engine
+│   ├── qwen35_sm89_engine.cu
+│   └── qwen35_sm89_engine.h
+├── tools/                   # Weight repacking and test utilities
+│   ├── repack_gguf_sm89.cu
+│   ├── repack_gguf_to_marlin.py
+│   ├── sweep_shapes.cu
+│   ├── test_kernel.cu
+│   └── test_mma.cu
+├── Makefile                 # Build system for engine, benchmarks, and tools
+├── benchmark_batch.py       # Batched inference throughput test
+├── full_3d_experiment.py    # 3D parameter sweep experiment
+├── generate_3d_html.py      # Generates 3D profiling HTML
+├── gpu_3d_sweep_results.json# Raw benchmark sweep data
+├── gpu_bottleneck_3d_viz.html# Interactive 3D visualization
+├── run_comprehensive_gpu_sweep.py
+├── test_engine_forward.py   # Python benchmark using libqwen35_sm89.so
+└── test_vllm.py             # Baseline vLLM comparison
+```
+
+---
+
+## Building from Source
+
+Prerequisites:
+- NVIDIA CUDA Toolkit 12.x or 13.x with `nvcc`
+- NVIDIA GPU with Compute Capability 8.9 (e.g., RTX 4060 Ti, RTX 4070, RTX 4080, RTX 4090, L4)
+
+Compile everything:
+```bash
+make all
+```
+
+Or compile individual targets:
+```bash
+make engine      # Compiles src/libqwen35_sm89.so
+make benchmarks  # Compiles all micro-benchmarks in benchmarks/
+make tools       # Compiles all utilities in tools/
+```
+
+---
+
+## Pre-compiled Binaries (Releases)
+
+Pre-built binaries compiled for `sm_89` are available as assets under the [GitHub Releases](../../releases) section of this repository:
+- `libqwen35_sm89.so` (Dynamic shared library)
+- `qwen35_sm89_binaries.tar.gz` (Complete bundle containing the engine library, all benchmarks, and tools)
+- Individual benchmark and tool ELF executables

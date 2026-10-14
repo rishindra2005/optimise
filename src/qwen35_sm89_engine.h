@@ -1,0 +1,39 @@
+#pragma once
+#include <stdint.h>
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Engine initialization configuration
+struct Qwen35Config {
+    int batch_size;       // 16
+    int max_seq_len;      // 4096
+    int num_layers;       // 32
+    int num_ssm_layers;   // 24
+    int num_attn_layers;  // 8
+    int hidden_dim;       // 4096
+    int ffn_dim;          // 12288
+    int vocab_size;       // 248320
+};
+
+// Public Engine API
+void* qwen35_engine_init(const char* weight_path, int batch_size);
+void qwen35_engine_destroy(void* handle);
+void qwen35_engine_reset_state(void* handle);
+
+// Decode step: takes batch_size tokens, outputs logits [batch_size, vocab_size]
+void qwen35_engine_decode_step(
+    void* handle,
+    const int32_t* h_token_ids,
+    float* h_logits);
+
+// Benchmarking step: runs captured cudaGraphExec_t directly on GPU
+float qwen35_engine_benchmark_graph(void* handle, int num_steps);
+
+#ifdef __cplusplus
+}
+#endif

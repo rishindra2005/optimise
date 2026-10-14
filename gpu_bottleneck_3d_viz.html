@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D Bottleneck Landscape: Qwen 3.5 9B on RTX 4070 (0 CPU Offload)</title>
+    <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: #0f172a;
+            color: #f1f5f9;
+            margin: 0;
+            padding: 24px;
+        }
+        h1, h2, h3 {
+            color: #38bdf8;
+            margin-bottom: 8px;
+        }
+        .card {
+            background: #1e293b;
+            border-radius: 12px;
+            padding: 20px;
+            margin-bottom: 24px;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.3);
+            border: 1px solid #334155;
+        }
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+            gap: 16px;
+            margin-bottom: 24px;
+        }
+        .stat-box {
+            background: #0f172a;
+            padding: 16px;
+            border-radius: 8px;
+            border-left: 4px solid #38bdf8;
+        }
+        .stat-val {
+            font-size: 28px;
+            font-weight: bold;
+            color: #38bdf8;
+            margin-top: 4px;
+        }
+        .stat-label {
+            font-size: 13px;
+            color: #94a3b8;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 12px;
+            font-size: 14px;
+        }
+        th, td {
+            padding: 10px 14px;
+            text-align: left;
+            border-bottom: 1px solid #334155;
+        }
+        th {
+            background-color: #0f172a;
+            color: #38bdf8;
+            font-weight: 600;
+        }
+        tr:hover {
+            background-color: #243247;
+        }
+        .badge {
+            display: inline-block;
+            padding: 4px 8px;
+            border-radius: 4px;
+            font-size: 12px;
+            font-weight: 600;
+        }
+        .badge-mem { background: #1e3a8a; color: #93c5fd; }
+        .badge-trans { background: #78350f; color: #fde68a; }
+        .badge-comp { background: #064e3b; color: #6ee7b7; }
+    </style>
+</head>
+<body>
+
+    <h1>3D LLM Hardware Bottleneck Landscape</h1>
+    <p style="color: #94a3b8; font-size: 16px;">
+        Empirical evaluation of <strong>Qwen 3.5 9B (Q4_K_M)</strong> with <strong>0 CPU offload</strong> (100% on RTX 4070 Laptop GPU, 8GB GDDR6, 256 GB/s).
+    </p>
+
+    <div class="grid">
+        <div class="stat-box">
+            <div class="stat-label">Peak Single-Stream TPS</div>
+            <div class="stat-val">43.3 tok/s</div>
+            <div style="font-size: 12px; color: #64748b; margin-top: 4px;">Memory-Bandwidth Bound (77.5% GDDR6 bus)</div>
+        </div>
+        <div class="stat-box" style="border-left-color: #10b981;">
+            <div class="stat-label">Peak Batched Throughput</div>
+            <div class="stat-val" style="color: #10b981;">179.1 tok/s</div>
+            <div style="font-size: 12px; color: #64748b; margin-top: 4px;">At Batch=16 (4.74x scaling via GEMM)</div>
+        </div>
+        <div class="stat-box" style="border-left-color: #f59e0b;">
+            <div class="stat-label">KV-Cache Footprint</div>
+            <div class="stat-val" style="color: #f59e0b;">32.25 KB/tok</div>
+            <div style="font-size: 12px; color: #64748b; margin-top: 4px;">Hybrid SSM (only 8 attention layers)</div>
+        </div>
+        <div class="stat-box" style="border-left-color: #a855f7;">
+            <div class="stat-label">Max Tested Context</div>
+            <div class="stat-val" style="color: #a855f7;">49,152 tokens</div>
+            <div style="font-size: 12px; color: #64748b; margin-top: 4px;">Fits in 6.84 GB / 8.19 GB VRAM (83.5%)</div>
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>1. Interactive 3D Surface: Batch Size &times; Context Length &times; Aggregate Throughput</h2>
+        <p style="color: #94a3b8; font-size: 14px;">
+            Click and drag to rotate in 3D. Notice the steep ascent along the <strong>Batch axis</strong> (moving from memory-bandwidth limit to compute saturation) and the gradual prefill dilution along the <strong>Context axis</strong>.
+        </p>
+        <div id="plot3d_tps" style="width: 100%; height: 600px;"></div>
+    </div>
+
+    <div class="card">
+        <h2>2. Interactive 3D Surface: Time-To-First-Token (TTFT) Latency Landscape</h2>
+        <p style="color: #94a3b8; font-size: 14px;">
+            Prefill latency landscape across batch sizes and prompt lengths. Shows how TTFT stays under 200ms for short prompts and scales up to 4.1s for concurrent 1000-token prompt evaluations.
+        </p>
+        <div id="plot3d_ttft" style="width: 100%; height: 600px;"></div>
+    </div>
+
+    <div class="card">
+        <h2>3. Roofline Analysis: Arithmetic Intensity vs Performance</h2>
+        <p style="color: #94a3b8; font-size: 14px;">
+            Empirical data points plotted against the physical hardware roofline of the RTX 4070 Laptop GPU (256 GB/s Memory Bandwidth ceiling vs 120 TFLOPS FP16 Tensor ceiling).
+        </p>
+        <div id="plot_roofline" style="width: 100%; height: 450px;"></div>
+    </div>
+
+    <div class="card">
+        <h2>4. VRAM Context Scaling & Capacity Cliff (Phase 2)</h2>
+        <p style="color: #94a3b8; font-size: 14px;">
+            Linear progression of VRAM allocation as context size scales from 8K up to 49K tokens on the RTX 4070 (8,188 MiB).
+        </p>
+        <div id="plot_vram" style="width: 100%; height: 400px;"></div>
+    </div>
+
+    <div class="card">
+        <h2>5. Complete Empirical Benchmark Table</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>Batch</th>
+                    <th>Prompt (Tok)</th>
+                    <th>TTFT (ms)</th>
+                    <th>Single Stream (tok/s)</th>
+                    <th>Aggregate (tok/s)</th>
+                    <th>VRAM (MiB)</th>
+                    <th>Memory BW</th>
+                    <th>Saturation</th>
+                    <th>Bottleneck Regime</th>
+                </tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                    <td><strong>1</strong></td>
+                    <td>83</td>
+                    <td>106.0 ms</td>
+                    <td>42.9</td>
+                    <td><strong style="color: #38bdf8;">37.8</strong></td>
+                    <td>5277 (64.4%)</td>
+                    <td>198.3 GB/s</td>
+                    <td>77.5%</td>
+                    <td><span class="badge badge-mem">GDDR6 Memory Bandwidth Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>1</strong></td>
+                    <td>347</td>
+                    <td>192.7 ms</td>
+                    <td>43.3</td>
+                    <td><strong style="color: #38bdf8;">34.8</strong></td>
+                    <td>5281 (64.5%)</td>
+                    <td>182.5 GB/s</td>
+                    <td>71.3%</td>
+                    <td><span class="badge badge-mem">GDDR6 Memory Bandwidth Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>1</strong></td>
+                    <td>677</td>
+                    <td>354.1 ms</td>
+                    <td>43.2</td>
+                    <td><strong style="color: #38bdf8;">29.9</strong></td>
+                    <td>5283 (64.5%)</td>
+                    <td>156.7 GB/s</td>
+                    <td>61.2%</td>
+                    <td><span class="badge badge-mem">GDDR6 Memory Bandwidth Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>1</strong></td>
+                    <td>1337</td>
+                    <td>591.5 ms</td>
+                    <td>43.2</td>
+                    <td><strong style="color: #38bdf8;">24.8</strong></td>
+                    <td>5291 (64.6%)</td>
+                    <td>130.0 GB/s</td>
+                    <td>50.8%</td>
+                    <td><span class="badge badge-mem">GDDR6 Memory Bandwidth Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>1</strong></td>
+                    <td>2690</td>
+                    <td>904.3 ms</td>
+                    <td>42.8</td>
+                    <td><strong style="color: #38bdf8;">20.1</strong></td>
+                    <td>5291 (64.6%)</td>
+                    <td>105.5 GB/s</td>
+                    <td>41.2%</td>
+                    <td><span class="badge badge-mem">GDDR6 Memory Bandwidth Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>2</strong></td>
+                    <td>83</td>
+                    <td>169.7 ms</td>
+                    <td>39.1</td>
+                    <td><strong style="color: #38bdf8;">65.4</strong></td>
+                    <td>5455 (66.6%)</td>
+                    <td>171.4 GB/s</td>
+                    <td>67.0%</td>
+                    <td><span class="badge badge-mem">GDDR6 Memory Bandwidth Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>2</strong></td>
+                    <td>347</td>
+                    <td>379.7 ms</td>
+                    <td>39.1</td>
+                    <td><strong style="color: #38bdf8;">53.1</strong></td>
+                    <td>5461 (66.7%)</td>
+                    <td>139.1 GB/s</td>
+                    <td>54.3%</td>
+                    <td><span class="badge badge-mem">GDDR6 Memory Bandwidth Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>2</strong></td>
+                    <td>677</td>
+                    <td>668.6 ms</td>
+                    <td>38.8</td>
+                    <td><strong style="color: #38bdf8;">43.2</strong></td>
+                    <td>5461 (66.7%)</td>
+                    <td>113.3 GB/s</td>
+                    <td>44.2%</td>
+                    <td><span class="badge badge-mem">GDDR6 Memory Bandwidth Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>2</strong></td>
+                    <td>1337</td>
+                    <td>1192.3 ms</td>
+                    <td>38.6</td>
+                    <td><strong style="color: #38bdf8;">32.2</strong></td>
+                    <td>5461 (66.7%)</td>
+                    <td>84.4 GB/s</td>
+                    <td>33.0%</td>
+                    <td><span class="badge badge-mem">GDDR6 Memory Bandwidth Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>2</strong></td>
+                    <td>2690</td>
+                    <td>1912.7 ms</td>
+                    <td>37.2</td>
+                    <td><strong style="color: #38bdf8;">23.6</strong></td>
+                    <td>5461 (66.7%)</td>
+                    <td>61.8 GB/s</td>
+                    <td>24.1%</td>
+                    <td><span class="badge badge-mem">GDDR6 Memory Bandwidth Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>4</strong></td>
+                    <td>83</td>
+                    <td>285.2 ms</td>
+                    <td>31.7</td>
+                    <td><strong style="color: #38bdf8;">97.8</strong></td>
+                    <td>5553 (67.8%)</td>
+                    <td>128.1 GB/s</td>
+                    <td>50.0%</td>
+                    <td><span class="badge badge-mem">Memory-to-Compute Transition Zone</span></td>
+                </tr>
+                <tr>
+                    <td><strong>4</strong></td>
+                    <td>347</td>
+                    <td>750.7 ms</td>
+                    <td>32.6</td>
+                    <td><strong style="color: #38bdf8;">72.2</strong></td>
+                    <td>5559 (67.9%)</td>
+                    <td>94.5 GB/s</td>
+                    <td>36.9%</td>
+                    <td><span class="badge badge-mem">Memory-to-Compute Transition Zone</span></td>
+                </tr>
+                <tr>
+                    <td><strong>4</strong></td>
+                    <td>677</td>
+                    <td>1433.7 ms</td>
+                    <td>32.4</td>
+                    <td><strong style="color: #38bdf8;">53.0</strong></td>
+                    <td>5569 (68.0%)</td>
+                    <td>69.5 GB/s</td>
+                    <td>27.1%</td>
+                    <td><span class="badge badge-mem">Memory-to-Compute Transition Zone</span></td>
+                </tr>
+                <tr>
+                    <td><strong>4</strong></td>
+                    <td>1337</td>
+                    <td>2247.8 ms</td>
+                    <td>26.6</td>
+                    <td><strong style="color: #38bdf8;">36.7</strong></td>
+                    <td>5569 (68.0%)</td>
+                    <td>48.1 GB/s</td>
+                    <td>18.8%</td>
+                    <td><span class="badge badge-mem">Memory-to-Compute Transition Zone</span></td>
+                </tr>
+                <tr>
+                    <td><strong>8</strong></td>
+                    <td>83</td>
+                    <td>521.9 ms</td>
+                    <td>19.9</td>
+                    <td><strong style="color: #38bdf8;">120.3</strong></td>
+                    <td>6015 (73.5%)</td>
+                    <td>78.8 GB/s</td>
+                    <td>30.8%</td>
+                    <td><span class="badge badge-comp">Tensor Core / Compute Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>8</strong></td>
+                    <td>347</td>
+                    <td>1298.9 ms</td>
+                    <td>19.6</td>
+                    <td><strong style="color: #38bdf8;">78.3</strong></td>
+                    <td>6023 (73.6%)</td>
+                    <td>51.3 GB/s</td>
+                    <td>20.0%</td>
+                    <td><span class="badge badge-comp">Tensor Core / Compute Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>8</strong></td>
+                    <td>677</td>
+                    <td>2760.2 ms</td>
+                    <td>19.0</td>
+                    <td><strong style="color: #38bdf8;">57.5</strong></td>
+                    <td>6025 (73.6%)</td>
+                    <td>37.7 GB/s</td>
+                    <td>14.7%</td>
+                    <td><span class="badge badge-comp">Tensor Core / Compute Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>8</strong></td>
+                    <td>1337</td>
+                    <td>3213.1 ms</td>
+                    <td>14.8</td>
+                    <td><strong style="color: #38bdf8;">38.1</strong></td>
+                    <td>6025 (73.6%)</td>
+                    <td>25.0 GB/s</td>
+                    <td>9.8%</td>
+                    <td><span class="badge badge-comp">Tensor Core / Compute Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>12</strong></td>
+                    <td>83</td>
+                    <td>795.0 ms</td>
+                    <td>20.5</td>
+                    <td><strong style="color: #38bdf8;">164.7</strong></td>
+                    <td>6297 (76.9%)</td>
+                    <td>71.9 GB/s</td>
+                    <td>28.1%</td>
+                    <td><span class="badge badge-comp">Tensor Core / Compute Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>12</strong></td>
+                    <td>347</td>
+                    <td>1825.3 ms</td>
+                    <td>19.3</td>
+                    <td><strong style="color: #38bdf8;">92.4</strong></td>
+                    <td>6309 (77.1%)</td>
+                    <td>40.3 GB/s</td>
+                    <td>15.8%</td>
+                    <td><span class="badge badge-comp">Tensor Core / Compute Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>12</strong></td>
+                    <td>677</td>
+                    <td>3998.4 ms</td>
+                    <td>16.9</td>
+                    <td><strong style="color: #38bdf8;">63.5</strong></td>
+                    <td>6309 (77.1%)</td>
+                    <td>27.7 GB/s</td>
+                    <td>10.8%</td>
+                    <td><span class="badge badge-comp">Tensor Core / Compute Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>16</strong></td>
+                    <td>83</td>
+                    <td>1061.0 ms</td>
+                    <td>17.4</td>
+                    <td><strong style="color: #38bdf8;">179.2</strong></td>
+                    <td>6459 (78.9%)</td>
+                    <td>58.7 GB/s</td>
+                    <td>22.9%</td>
+                    <td><span class="badge badge-comp">Tensor Core / Compute Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>16</strong></td>
+                    <td>347</td>
+                    <td>1936.1 ms</td>
+                    <td>15.3</td>
+                    <td><strong style="color: #38bdf8;">96.7</strong></td>
+                    <td>6461 (78.9%)</td>
+                    <td>31.7 GB/s</td>
+                    <td>12.4%</td>
+                    <td><span class="badge badge-comp">Tensor Core / Compute Bound</span></td>
+                </tr>
+                <tr>
+                    <td><strong>16</strong></td>
+                    <td>677</td>
+                    <td>4108.0 ms</td>
+                    <td>12.6</td>
+                    <td><strong style="color: #38bdf8;">63.2</strong></td>
+                    <td>6461 (78.9%)</td>
+                    <td>20.7 GB/s</td>
+                    <td>8.1%</td>
+                    <td><span class="badge badge-comp">Tensor Core / Compute Bound</span></td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+
+    <script>
+        const xBatch = [1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 16, 16, 16];
+        const yCtx = [83, 347, 677, 1337, 2690, 83, 347, 677, 1337, 2690, 83, 347, 677, 1337, 83, 347, 677, 1337, 83, 347, 677, 83, 347, 677];
+        const zTps = [37.84, 34.83, 29.91, 24.81, 20.14, 65.44, 53.09, 43.24, 32.22, 23.6, 97.76, 72.17, 53.05, 36.73, 120.32, 78.27, 57.5, 38.15, 164.73, 92.38, 63.49, 179.15, 96.71, 63.25];
+        const zTtft = [105.98, 192.72, 354.05, 591.49, 904.28, 169.66, 379.74, 668.62, 1192.27, 1912.73, 285.24, 750.68, 1433.69, 2247.83, 521.91, 1298.88, 2760.2, 3213.09, 794.99, 1825.3, 3998.39, 1061.01, 1936.08, 4108.01];
+        const hoverText = ["Batch: 1<br>Context: 83 tok<br>Agg TPS: 37.8<br>Single TPS: 42.9<br>TTFT: 106.0ms<br>BW: 198.3 GB/s (77.5%)<br>Regime: GDDR6 Memory Bandwidth Bound", "Batch: 1<br>Context: 347 tok<br>Agg TPS: 34.8<br>Single TPS: 43.3<br>TTFT: 192.7ms<br>BW: 182.5 GB/s (71.3%)<br>Regime: GDDR6 Memory Bandwidth Bound", "Batch: 1<br>Context: 677 tok<br>Agg TPS: 29.9<br>Single TPS: 43.2<br>TTFT: 354.1ms<br>BW: 156.7 GB/s (61.2%)<br>Regime: GDDR6 Memory Bandwidth Bound", "Batch: 1<br>Context: 1337 tok<br>Agg TPS: 24.8<br>Single TPS: 43.2<br>TTFT: 591.5ms<br>BW: 130.0 GB/s (50.8%)<br>Regime: GDDR6 Memory Bandwidth Bound", "Batch: 1<br>Context: 2690 tok<br>Agg TPS: 20.1<br>Single TPS: 42.8<br>TTFT: 904.3ms<br>BW: 105.5 GB/s (41.2%)<br>Regime: GDDR6 Memory Bandwidth Bound", "Batch: 2<br>Context: 83 tok<br>Agg TPS: 65.4<br>Single TPS: 39.1<br>TTFT: 169.7ms<br>BW: 171.4 GB/s (67.0%)<br>Regime: GDDR6 Memory Bandwidth Bound", "Batch: 2<br>Context: 347 tok<br>Agg TPS: 53.1<br>Single TPS: 39.1<br>TTFT: 379.7ms<br>BW: 139.1 GB/s (54.3%)<br>Regime: GDDR6 Memory Bandwidth Bound", "Batch: 2<br>Context: 677 tok<br>Agg TPS: 43.2<br>Single TPS: 38.8<br>TTFT: 668.6ms<br>BW: 113.3 GB/s (44.2%)<br>Regime: GDDR6 Memory Bandwidth Bound", "Batch: 2<br>Context: 1337 tok<br>Agg TPS: 32.2<br>Single TPS: 38.6<br>TTFT: 1192.3ms<br>BW: 84.4 GB/s (33.0%)<br>Regime: GDDR6 Memory Bandwidth Bound", "Batch: 2<br>Context: 2690 tok<br>Agg TPS: 23.6<br>Single TPS: 37.2<br>TTFT: 1912.7ms<br>BW: 61.8 GB/s (24.1%)<br>Regime: GDDR6 Memory Bandwidth Bound", "Batch: 4<br>Context: 83 tok<br>Agg TPS: 97.8<br>Single TPS: 31.7<br>TTFT: 285.2ms<br>BW: 128.1 GB/s (50.0%)<br>Regime: Memory-to-Compute Transition Zone", "Batch: 4<br>Context: 347 tok<br>Agg TPS: 72.2<br>Single TPS: 32.6<br>TTFT: 750.7ms<br>BW: 94.5 GB/s (36.9%)<br>Regime: Memory-to-Compute Transition Zone", "Batch: 4<br>Context: 677 tok<br>Agg TPS: 53.0<br>Single TPS: 32.4<br>TTFT: 1433.7ms<br>BW: 69.5 GB/s (27.1%)<br>Regime: Memory-to-Compute Transition Zone", "Batch: 4<br>Context: 1337 tok<br>Agg TPS: 36.7<br>Single TPS: 26.6<br>TTFT: 2247.8ms<br>BW: 48.1 GB/s (18.8%)<br>Regime: Memory-to-Compute Transition Zone", "Batch: 8<br>Context: 83 tok<br>Agg TPS: 120.3<br>Single TPS: 19.9<br>TTFT: 521.9ms<br>BW: 78.8 GB/s (30.8%)<br>Regime: Tensor Core / Compute Bound", "Batch: 8<br>Context: 347 tok<br>Agg TPS: 78.3<br>Single TPS: 19.6<br>TTFT: 1298.9ms<br>BW: 51.3 GB/s (20.0%)<br>Regime: Tensor Core / Compute Bound", "Batch: 8<br>Context: 677 tok<br>Agg TPS: 57.5<br>Single TPS: 19.0<br>TTFT: 2760.2ms<br>BW: 37.7 GB/s (14.7%)<br>Regime: Tensor Core / Compute Bound", "Batch: 8<br>Context: 1337 tok<br>Agg TPS: 38.1<br>Single TPS: 14.8<br>TTFT: 3213.1ms<br>BW: 25.0 GB/s (9.8%)<br>Regime: Tensor Core / Compute Bound", "Batch: 12<br>Context: 83 tok<br>Agg TPS: 164.7<br>Single TPS: 20.5<br>TTFT: 795.0ms<br>BW: 71.9 GB/s (28.1%)<br>Regime: Tensor Core / Compute Bound", "Batch: 12<br>Context: 347 tok<br>Agg TPS: 92.4<br>Single TPS: 19.3<br>TTFT: 1825.3ms<br>BW: 40.3 GB/s (15.8%)<br>Regime: Tensor Core / Compute Bound", "Batch: 12<br>Context: 677 tok<br>Agg TPS: 63.5<br>Single TPS: 16.9<br>TTFT: 3998.4ms<br>BW: 27.7 GB/s (10.8%)<br>Regime: Tensor Core / Compute Bound", "Batch: 16<br>Context: 83 tok<br>Agg TPS: 179.2<br>Single TPS: 17.4<br>TTFT: 1061.0ms<br>BW: 58.7 GB/s (22.9%)<br>Regime: Tensor Core / Compute Bound", "Batch: 16<br>Context: 347 tok<br>Agg TPS: 96.7<br>Single TPS: 15.3<br>TTFT: 1936.1ms<br>BW: 31.7 GB/s (12.4%)<br>Regime: Tensor Core / Compute Bound", "Batch: 16<br>Context: 677 tok<br>Agg TPS: 63.2<br>Single TPS: 12.6<br>TTFT: 4108.0ms<br>BW: 20.7 GB/s (8.1%)<br>Regime: Tensor Core / Compute Bound"];
+
+        // 1. 3D Throughput Plot
+        const trace3d_tps = {
+            x: xBatch,
+            y: yCtx,
+            z: zTps,
+            text: hoverText,
+            hoverinfo: 'text',
+            mode: 'markers',
+            marker: {
+                size: 8,
+                color: zTps,
+                colorscale: 'Viridis',
+                colorbar: { title: 'Agg TPS', thickness: 15 },
+                opacity: 0.95
+            },
+            type: 'scatter3d'
+        };
+
+        const layout3d_tps = {
+            paper_bgcolor: '#1e293b',
+            plot_bgcolor: '#1e293b',
+            scene: {
+                xaxis: { title: 'Batch Size (Parallel Slots)', color: '#94a3b8', gridcolor: '#334155' },
+                yaxis: { title: 'Prompt Tokens (Context)', color: '#94a3b8', gridcolor: '#334155' },
+                zaxis: { title: 'Aggregate TPS (tok/s)', color: '#38bdf8', gridcolor: '#334155' },
+                camera: { eye: { x: 1.6, y: -1.6, z: 1.2 } }
+            },
+            margin: { l: 0, r: 0, b: 0, t: 30 }
+        };
+        Plotly.newPlot('plot3d_tps', [trace3d_tps], layout3d_tps);
+
+        // 2. 3D TTFT Plot
+        const trace3d_ttft = {
+            x: xBatch,
+            y: yCtx,
+            z: zTtft,
+            text: hoverText,
+            hoverinfo: 'text',
+            mode: 'markers',
+            marker: {
+                size: 8,
+                color: zTtft,
+                colorscale: 'Plasma',
+                colorbar: { title: 'TTFT (ms)', thickness: 15 },
+                opacity: 0.95
+            },
+            type: 'scatter3d'
+        };
+
+        const layout3d_ttft = {
+            paper_bgcolor: '#1e293b',
+            plot_bgcolor: '#1e293b',
+            scene: {
+                xaxis: { title: 'Batch Size', color: '#94a3b8', gridcolor: '#334155' },
+                yaxis: { title: 'Prompt Tokens', color: '#94a3b8', gridcolor: '#334155' },
+                zaxis: { title: 'TTFT (ms)', color: '#f43f5e', gridcolor: '#334155' },
+                camera: { eye: { x: 1.5, y: -1.7, z: 1.3 } }
+            },
+            margin: { l: 0, r: 0, b: 0, t: 30 }
+        };
+        Plotly.newPlot('plot3d_ttft', [trace3d_ttft], layout3d_ttft);
+
+        // 3. Roofline Plot
+        const intensities = [3.4, 6.8, 13.6, 27.2, 40.8, 54.4];
+        const roofline_bw = intensities.map(i => Math.min(256.0 * i, 120000.0) / 1000.0);
+        
+        // Empirically measured points
+        const emp_intensities = [3.44, 3.44, 3.44, 3.44, 3.44, 6.87, 6.87, 6.87, 6.87, 6.87, 13.74, 13.74, 13.74, 13.74, 27.48, 27.48, 27.48, 27.48, 41.22, 41.22, 41.22, 54.96, 54.96, 54.96];
+        const emp_tflops = [0.68, 0.63, 0.54, 0.45, 0.36, 1.18, 0.96, 0.78, 0.58, 0.42, 1.76, 1.3, 0.95, 0.66, 2.17, 1.41, 1.03, 0.69, 2.97, 1.66, 1.14, 3.22, 1.74, 1.14];
+
+        const trace_roof_line = {
+            x: intensities,
+            y: roofline_bw,
+            mode: 'lines',
+            name: 'RTX 4070 Theoretical Roofline (256 GB/s / 120 TFLOPS)',
+            line: { color: '#38bdf8', width: 3, dash: 'dash' }
+        };
+
+        const trace_roof_pts = {
+            x: emp_intensities,
+            y: emp_tflops,
+            mode: 'markers',
+            name: 'Empirical Measured Points (Batch 1 to 16)',
+            marker: { size: 9, color: '#10b981' }
+        };
+
+        const layout_roof = {
+            paper_bgcolor: '#1e293b',
+            plot_bgcolor: '#0f172a',
+            xaxis: { title: 'Arithmetic Intensity (FLOPs / Byte)', color: '#94a3b8', gridcolor: '#334155' },
+            yaxis: { title: 'Attained Compute (TFLOPS)', color: '#38bdf8', gridcolor: '#334155' },
+            legend: { font: { color: '#f1f5f9' } },
+            margin: { l: 60, r: 20, b: 50, t: 30 }
+        };
+        Plotly.newPlot('plot_roofline', [trace_roof_line, trace_roof_pts], layout_roof);
+
+        // 4. VRAM Plot
+        const vramData = [{"ctx_size": 8192, "vram_mib": 5549, "vram_pct": 67.8, "status": "Allocated Successfully"}, {"ctx_size": 16384, "vram_mib": 5807, "vram_pct": 70.9, "status": "Allocated Successfully"}, {"ctx_size": 24576, "vram_mib": 6065, "vram_pct": 74.1, "status": "Allocated Successfully"}, {"ctx_size": 32768, "vram_mib": 6323, "vram_pct": 77.2, "status": "Allocated Successfully"}, {"ctx_size": 40960, "vram_mib": 6581, "vram_pct": 80.4, "status": "Allocated Successfully"}, {"ctx_size": 49152, "vram_mib": 6839, "vram_pct": 83.5, "status": "Allocated Successfully"}];
+        const ctxSizes = vramData.map(v => v.ctx_size);
+        const vramMib = vramData.map(v => v.vram_mib);
+
+        const trace_vram = {
+            x: ctxSizes,
+            y: vramMib,
+            mode: 'lines+markers',
+            name: 'VRAM Consumed (MiB)',
+            line: { color: '#f59e0b', width: 3 },
+            marker: { size: 8, color: '#f59e0b' }
+        };
+
+        const trace_vram_limit = {
+            x: [ctxSizes[0], ctxSizes[ctxSizes.length - 1]],
+            y: [8188, 8188],
+            mode: 'lines',
+            name: 'RTX 4070 VRAM Hardware Ceiling (8188 MiB)',
+            line: { color: '#ef4444', width: 2, dash: 'dot' }
+        };
+
+        const layout_vram = {
+            paper_bgcolor: '#1e293b',
+            plot_bgcolor: '#0f172a',
+            xaxis: { title: 'Total Context Window (Tokens)', color: '#94a3b8', gridcolor: '#334155' },
+            yaxis: { title: 'VRAM Usage (MiB)', color: '#f59e0b', gridcolor: '#334155', range: [4500, 8500] },
+            legend: { font: { color: '#f1f5f9' } },
+            margin: { l: 60, r: 20, b: 50, t: 30 }
+        };
+        Plotly.newPlot('plot_vram', [trace_vram, trace_vram_limit], layout_vram);
+    </script>
+</body>
+</html>
