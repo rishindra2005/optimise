@@ -20,6 +20,8 @@ High-performance, bare-metal CUDA inference engine and micro-benchmarking suite 
   - `bench_w4a16_lm_head_argmax`: Fused in-register W4A16 vocabulary projection and block-argmax reduction.
   - `bench_fused_epilogues_rmsnorm`: Vectorized uint4 (8 BF16 elements/thread) L2-resident RMSNorm.
   - `bench_ssm_reg_cache`: Register-cached SSM state recurrent step.
+  - `bench_prefill_and_long_context`: Chunked prefill & long-context Flash-Decoding benchmark.
+  - `bench_w4a16_dynamic_and_prefill`: Dynamic batch/seq-len W4A16 GEMM with stream-K tile decomposition.
 - **Repacking & Optimization Tools (`tools/`)**:
   - `repack_gguf_to_marlin.py`: Weight repacking script for Marlin format.
   - `repack_gguf_sm89.cu`: Fast GGUF weight transformation for sm_89 memory layouts.
@@ -47,7 +49,8 @@ High-performance, bare-metal CUDA inference engine and micro-benchmarking suite 
 │   └── bench_w4a16_splitk_36sm.cu
 ├── src/                     # Core inference engine
 │   ├── qwen35_sm89_engine.cu
-│   └── qwen35_sm89_engine.h
+│   ├── qwen35_sm89_engine.h
+│   └── qwen35_sweep_kernels.cuh
 ├── tools/                   # Weight repacking and test utilities
 │   ├── repack_gguf_sm89.cu
 │   ├── repack_gguf_to_marlin.py
@@ -61,6 +64,7 @@ High-performance, bare-metal CUDA inference engine and micro-benchmarking suite 
 ├── gpu_3d_sweep_results.json# Raw benchmark sweep data
 ├── gpu_bottleneck_3d_viz.html# Interactive 3D visualization
 ├── run_comprehensive_gpu_sweep.py
+├── test_comprehensive_sweep.py # Grid search matrix over B in [1..32] x S in [128..4096]
 ├── test_engine_forward.py   # Python benchmark using libqwen35_sm89.so
 └── test_vllm.py             # Baseline vLLM comparison
 ```

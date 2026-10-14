@@ -63,6 +63,8 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
     );
 }
 
+#include "qwen35_sweep_kernels.cuh"
+
 // -----------------------------------------------------------------------------
 // 1. Vectorized L2-Resident RMSNorm (1 block per row, 128 threads)
 // Processes row using uint4 (8 BF16 elements per thread), takes ~2.9 us per launch!
@@ -994,6 +996,27 @@ struct Qwen35EngineState {
     uint4* d_lm_head_weights;          // [485 MB INT4 LM Head]
     __nv_bfloat16* d_scales;
     __nv_bfloat16* d_mins;
+
+    // Sweep and Prefill Extensions
+    bool is_sweep;
+    size_t total_vram_bytes;
+    int max_seq_len;
+
+    // Split-KV FlashDecode Buffers
+    float* d_split_max;    // [B, 16, 8]
+    float* d_split_sum;    // [B, 16, 8]
+    float* d_split_accum;  // [B, 16, 8, 256]
+
+    // Prefill Buffers
+    __nv_bfloat16* d_qkv_prefill;
+    __nv_bfloat16* d_gate_prefill;
+    __nv_bfloat16* d_alpha_prefill;
+    __nv_bfloat16* d_beta_prefill;
+    __nv_bfloat16* d_out_prefill;
+    __nv_bfloat16* d_q_prefill;
+    __nv_bfloat16* d_k_prefill;
+    __nv_bfloat16* d_v_prefill;
+    float* d_head_scales;
 };
 
 // -----------------------------------------------------------------------------
@@ -1408,10 +1431,323 @@ void qwen35_engine_profile_breakdown(void* handle) {
     CHECK_CUDA(cudaEventDestroy(stop));
 }
 
+void* qwen35_engine_init_sweep(int batch_size, int max_seq_len) {
+    Qwen35EngineState* state = (Qwen35EngineState*)malloc(sizeof(Qwen35EngineState));
+    memset(state, 0, sizeof(Qwen35EngineState));
+    state->is_sweep = true;
+    state->config.batch_size = batch_size;
+    state->config.max_seq_len = max_seq_len;
+    state->config.num_layers = 32;
+    state->config.num_ssm_layers = 24;
+    state->config.num_attn_layers = 8;
+    state->config.hidden_dim = 4096;
+    state->config.ffn_dim = 12288;
+    state->config.vocab_size = 248320;
+    state->max_seq_len = max_seq_len;
+
+    int B = batch_size;
+    int num_lm_blocks = (state->config.vocab_size + 127) / 128; // 1940 blocks
+
+    CHECK_CUDA(cudaStreamCreateWithPriority(&state->stream, cudaStreamNonBlocking, -1));
+
+    // 1. FP8 Recurrent State Arena (24 SSM Layers)
+    size_t state_bytes = (size_t)B * 24 * 32 * 128 * 128 * sizeof(__nv_fp8_e4m3);
+    CHECK_CUDA(cudaMalloc(&state->d_state_arena_fp8, state_bytes));
+    CHECK_CUDA(cudaMemset(state->d_state_arena_fp8, 0, state_bytes));
+
+    // 2. FP8 Paged KV Cache (8 Attention Layers, max_seq_len)
+    int num_pages = (B * max_seq_len + 15) / 16;
+    if (num_pages < 2048) num_pages = 2048;
+    size_t kv_pool_bytes = (size_t)num_pages * 16 * 4 * 256 * sizeof(__nv_fp8_e4m3);
+    CHECK_CUDA(cudaMalloc(&state->d_paged_k_pool_fp8, kv_pool_bytes));
+    CHECK_CUDA(cudaMalloc(&state->d_paged_v_pool_fp8, kv_pool_bytes));
+    CHECK_CUDA(cudaMemset(state->d_paged_k_pool_fp8, 0x3c, kv_pool_bytes));
+    CHECK_CUDA(cudaMemset(state->d_paged_v_pool_fp8, 0x3c, kv_pool_bytes));
+
+    CHECK_CUDA(cudaMalloc(&state->d_page_table, (size_t)B * 256 * sizeof(int)));
+    int* h_page_table = (int*)malloc((size_t)B * 256 * sizeof(int));
+    for (int b = 0; b < B; ++b) {
+        for (int p = 0; p < 256; ++p) {
+            h_page_table[b * 256 + p] = (b * 256 + p) % num_pages;
+        }
+    }
+    CHECK_CUDA(cudaMemcpy(state->d_page_table, h_page_table, (size_t)B * 256 * sizeof(int), cudaMemcpyHostToDevice));
+    free(h_page_table);
+
+    CHECK_CUDA(cudaMalloc(&state->d_q_norm_w, 256 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMemset(state->d_q_norm_w, 0x3F, 256 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&state->d_k_scales, 4 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_v_scales, 4 * sizeof(float)));
+    CHECK_CUDA(cudaMemset(state->d_k_scales, 0x3F, 4 * sizeof(float)));
+    CHECK_CUDA(cudaMemset(state->d_v_scales, 0x3F, 4 * sizeof(float)));
+
+    // 3. Persistent Activation Workspace (pinned in L2)
+    size_t workspace_bytes = 16 * 1024 * 1024;
+    CHECK_CUDA(cudaMalloc(&state->d_workspace, workspace_bytes));
+    char* ws = reinterpret_cast<char*>(state->d_workspace);
+    size_t ws_offset = 0;
+
+    state->d_hidden_states = reinterpret_cast<__nv_bfloat16*>(ws + ws_offset);
+    ws_offset += (size_t)B * 4096 * sizeof(__nv_bfloat16);
+
+    state->d_norm_buf = reinterpret_cast<__nv_bfloat16*>(ws + ws_offset);
+    ws_offset += (size_t)B * 4096 * sizeof(__nv_bfloat16);
+
+    state->d_qkv_gate_buf = reinterpret_cast<__nv_bfloat16*>(ws + ws_offset);
+    ws_offset += (size_t)B * 12288 * sizeof(__nv_bfloat16);
+
+    state->d_mlp_intermediate = reinterpret_cast<__nv_bfloat16*>(ws + ws_offset);
+    ws_offset += (size_t)B * 12288 * sizeof(__nv_bfloat16);
+
+    state->d_gemm_accum = reinterpret_cast<float*>(ws + ws_offset);
+    ws_offset += (size_t)B * 24576 * sizeof(float);
+
+    state->d_token_ids = reinterpret_cast<int32_t*>(ws + ws_offset);
+    ws_offset += (size_t)B * sizeof(int32_t);
+
+    state->d_token_ids_out = reinterpret_cast<int32_t*>(ws + ws_offset);
+    ws_offset += (size_t)B * sizeof(int32_t);
+
+    state->d_block_cands = reinterpret_cast<ArgmaxCandidate*>(ws + ws_offset);
+    ws_offset += (size_t)B * num_lm_blocks * sizeof(ArgmaxCandidate);
+
+    CHECK_CUDA(cudaMalloc(&state->d_logits, (size_t)B * 248320 * sizeof(float)));
+
+    // Weights & parameters
+    CHECK_CUDA(cudaMalloc(&state->d_rms_w, 4096 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_ssm_a, 32 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_ssm_bias, 32 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_ssm_norm_w, 128 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_dummy_weights, 32 * 1024 * 1024));
+    CHECK_CUDA(cudaMalloc(&state->d_lm_head_weights, (size_t)(4096 / 8) * 248320 * sizeof(uint32_t)));
+    CHECK_CUDA(cudaMalloc(&state->d_scales, 24576 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&state->d_mins, 24576 * sizeof(__nv_bfloat16)));
+
+    CHECK_CUDA(cudaMemset(state->d_rms_w, 0x3F, 4096 * sizeof(float)));
+    CHECK_CUDA(cudaMemset(state->d_ssm_norm_w, 0x3F, 128 * sizeof(float)));
+    CHECK_CUDA(cudaMemset(state->d_dummy_weights, 0x12, 32 * 1024 * 1024));
+    CHECK_CUDA(cudaMemset(state->d_lm_head_weights, 0x12, (size_t)(4096 / 8) * 248320 * sizeof(uint32_t)));
+    CHECK_CUDA(cudaMemset(state->d_scales, 0x38, 24576 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMemset(state->d_mins, 0x00, 24576 * sizeof(__nv_bfloat16)));
+
+    // 4. Split-KV Buffers
+    int max_splits = 8;
+    CHECK_CUDA(cudaMalloc(&state->d_split_max, (size_t)B * 16 * max_splits * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_split_sum, (size_t)B * 16 * max_splits * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_split_accum, (size_t)B * 16 * max_splits * 256 * sizeof(float)));
+
+    // 5. Prefill Buffers
+    size_t prefill_toks = (size_t)B * max_seq_len;
+    CHECK_CUDA(cudaMalloc(&state->d_qkv_prefill, prefill_toks * 8192 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&state->d_gate_prefill, prefill_toks * 4096 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&state->d_alpha_prefill, prefill_toks * 32 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&state->d_beta_prefill, prefill_toks * 32 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&state->d_out_prefill, prefill_toks * 4096 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&state->d_q_prefill, prefill_toks * 16 * 256 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&state->d_k_prefill, prefill_toks * 4 * 256 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&state->d_v_prefill, prefill_toks * 4 * 256 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&state->d_head_scales, (size_t)B * 32 * sizeof(float)));
+    CHECK_CUDA(cudaMemset(state->d_head_scales, 0x3F, (size_t)B * 32 * sizeof(float)));
+
+    // Total VRAM accounting
+    size_t static_weights = 4010ULL * 1024 * 1024;
+    size_t fp8_kv_bytes = (size_t)B * 8 * 4 * 256 * max_seq_len * 2 * sizeof(__nv_fp8_e4m3);
+    state->total_vram_bytes = static_weights + state_bytes + fp8_kv_bytes + (32ULL * 1024 * 1024);
+
+    return (void*)state;
+}
+
+float qwen35_engine_benchmark_prefill(void* handle, int seq_len) {
+    Qwen35EngineState* state = (Qwen35EngineState*)handle;
+    int B = state->config.batch_size;
+    int S = seq_len;
+
+    cudaEvent_t start, stop;
+    CHECK_CUDA(cudaEventCreate(&start));
+    CHECK_CUDA(cudaEventCreate(&stop));
+
+    dim3 grid_ssm(32, B);
+    dim3 block_ssm(128);
+
+    int tokens_per_block = 16;
+    dim3 grid_attn((S + tokens_per_block - 1) / tokens_per_block, 16, B);
+    dim3 block_attn(32, tokens_per_block);
+
+    // Warmup 1 pass
+    fused_gated_deltanet_chunked_prefill_kernel<<<grid_ssm, block_ssm, 0, state->stream>>>(
+        state->d_qkv_prefill, state->d_gate_prefill, state->d_alpha_prefill, state->d_beta_prefill,
+        state->d_ssm_a, state->d_ssm_bias, state->d_ssm_norm_w,
+        state->d_state_arena_fp8, state->d_head_scales, state->d_out_prefill, B, S);
+    causal_flash_attn_prefill_kernel<<<grid_attn, block_attn, 0, state->stream>>>(
+        state->d_q_prefill, state->d_k_prefill, state->d_v_prefill, state->d_q_prefill,
+        state->d_q_norm_w, state->d_q_norm_w,
+        state->d_paged_k_pool_fp8, state->d_paged_v_pool_fp8, state->d_page_table,
+        state->d_k_scales, state->d_v_scales, state->d_q_prefill, B, S, 16);
+    CHECK_CUDA(cudaStreamSynchronize(state->stream));
+
+    int iters = (S >= 2048) ? 2 : 4;
+    CHECK_CUDA(cudaEventRecord(start, state->stream));
+    for (int it = 0; it < iters; ++it) {
+        for (int l = 0; l < 24; ++l) {
+            fused_gated_deltanet_chunked_prefill_kernel<<<grid_ssm, block_ssm, 0, state->stream>>>(
+                state->d_qkv_prefill, state->d_gate_prefill, state->d_alpha_prefill, state->d_beta_prefill,
+                state->d_ssm_a, state->d_ssm_bias, state->d_ssm_norm_w,
+                state->d_state_arena_fp8 + (size_t)l * (B * 32 * 128 * 128), state->d_head_scales,
+                state->d_out_prefill, B, S);
+        }
+        for (int l = 0; l < 8; ++l) {
+            causal_flash_attn_prefill_kernel<<<grid_attn, block_attn, 0, state->stream>>>(
+                state->d_q_prefill, state->d_k_prefill, state->d_v_prefill, state->d_q_prefill,
+                state->d_q_norm_w, state->d_q_norm_w,
+                state->d_paged_k_pool_fp8, state->d_paged_v_pool_fp8, state->d_page_table,
+                state->d_k_scales, state->d_v_scales, state->d_q_prefill, B, S, 16);
+        }
+    }
+    CHECK_CUDA(cudaEventRecord(stop, state->stream));
+    CHECK_CUDA(cudaEventSynchronize(stop));
+
+    float total_ms = 0.0f;
+    CHECK_CUDA(cudaEventElapsedTime(&total_ms, start, stop));
+    CHECK_CUDA(cudaEventDestroy(start));
+    CHECK_CUDA(cudaEventDestroy(stop));
+
+    return total_ms / iters;
+}
+
+float qwen35_engine_benchmark_decode_sweep(void* handle, int num_steps, int current_seq_len) {
+    Qwen35EngineState* state = (Qwen35EngineState*)handle;
+    int B = state->config.batch_size;
+    int S = current_seq_len;
+    int num_lm_blocks = (state->config.vocab_size + 127) / 128;
+
+    int N_splits = 1;
+    int tokens_per_split = 256;
+    if (S > 2048) {
+        N_splits = 8;
+        tokens_per_split = 512;
+    } else if (S > 1024) {
+        N_splits = 4;
+        tokens_per_split = 512;
+    } else if (S > 512) {
+        N_splits = 2;
+        tokens_per_split = 512;
+    } else if (S > 256) {
+        N_splits = 2;
+        tokens_per_split = 256;
+    }
+
+    dim3 grid_split(16, B, N_splits);
+    dim3 block_split(32);
+    dim3 grid_merge(16, B);
+    dim3 block_merge(32);
+
+    cudaEvent_t start, stop;
+    CHECK_CUDA(cudaEventCreate(&start));
+    CHECK_CUDA(cudaEventCreate(&stop));
+
+    auto run_one_decode_step = [&]() {
+        for (int l = 0; l < state->config.num_layers; ++l) {
+            fast_rmsnorm_vectorized_kernel<<<B, 128, 0, state->stream>>>(
+                state->d_hidden_states, state->d_rms_w, state->d_norm_buf, B, 4096);
+
+            if (B == 1) {
+                w4a16_gemv_b1_kernel<<<96, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_qkv_gate_buf, 4096, 12288);
+            } else {
+                w4a16_gemm_dynamic_m_kernel<<<96, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_qkv_gate_buf, B, 4096, 12288);
+            }
+
+            if ((l + 1) % 4 != 0) {
+                int ssm_l = l - (l / 4);
+                fused_gated_deltanet_decode_kernel<<<dim3(32, B), 128, 0, state->stream>>>(
+                    state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, nullptr, nullptr,
+                    state->d_ssm_a, state->d_ssm_bias, state->d_ssm_norm_w,
+                    state->d_state_arena_fp8 + (size_t)ssm_l * (B * 32 * 128 * 128),
+                    state->d_head_scales, state->d_norm_buf, B);
+            } else {
+                fast_gqa_split_kv_fp8_kernel<<<grid_split, block_split, 0, state->stream>>>(
+                    state->d_qkv_gate_buf, state->d_q_norm_w, state->d_q_norm_w,
+                    state->d_paged_k_pool_fp8, state->d_paged_v_pool_fp8,
+                    state->d_k_scales, state->d_v_scales, state->d_page_table,
+                    state->d_split_max, state->d_split_sum, state->d_split_accum,
+                    B, S, 16, tokens_per_split, N_splits);
+                fast_gqa_split_kv_merge_kernel<<<grid_merge, block_merge, 0, state->stream>>>(
+                    state->d_split_max, state->d_split_sum, state->d_split_accum,
+                    state->d_qkv_gate_buf + 4096, state->d_norm_buf, B, N_splits);
+            }
+
+            if (B == 1) {
+                w4a16_gemv_b1_kernel<<<32, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_hidden_states, 4096, 4096);
+            } else {
+                w4a16_gemm_dynamic_m_kernel<<<32, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_hidden_states, B, 4096, 4096);
+            }
+
+            fast_rmsnorm_vectorized_kernel<<<B, 128, 0, state->stream>>>(
+                state->d_hidden_states, state->d_rms_w, state->d_norm_buf, B, 4096);
+
+            if (B == 1) {
+                w4a16_gemv_b1_kernel<<<192, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_mlp_intermediate, 4096, 24576);
+            } else {
+                w4a16_gemm_dynamic_m_kernel<<<192, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_mlp_intermediate, B, 4096, 24576);
+            }
+
+            fast_swiglu_vectorized_kernel<<<(B * 12288 / 4 + 127) / 128, 128, 0, state->stream>>>(
+                state->d_gemm_accum, state->d_mlp_intermediate, B, 12288);
+
+            if (B == 1) {
+                w4a16_gemv_b1_kernel<<<32, 256, 0, state->stream>>>(
+                    state->d_mlp_intermediate, state->d_dummy_weights, state->d_hidden_states, 12288, 4096);
+            } else {
+                w4a16_gemm_dynamic_m_kernel<<<32, 256, 0, state->stream>>>(
+                    state->d_mlp_intermediate, state->d_dummy_weights, state->d_hidden_states, B, 12288, 4096);
+            }
+
+            fast_fused_residual_add_kernel<<<(B * 4096 / 8 + 127) / 128, 128, 0, state->stream>>>(
+                state->d_gemm_accum, state->d_hidden_states, B * 4096);
+        }
+
+        fast_rmsnorm_vectorized_kernel<<<B, 128, 0, state->stream>>>(
+            state->d_hidden_states, state->d_rms_w, state->d_norm_buf, B, 4096);
+
+        w4a16_lm_head_tile_argmax_kernel<<<388, 256, 0, state->stream>>>(
+            state->d_norm_buf, state->d_lm_head_weights, state->d_scales, state->d_mins,
+            state->d_block_cands, B, 4096, state->config.vocab_size, num_lm_blocks);
+        final_argmax_reduction_kernel<<<B, 256, 0, state->stream>>>(
+            state->d_block_cands, state->d_token_ids_out, num_lm_blocks);
+    };
+
+    for (int i = 0; i < 5; ++i) run_one_decode_step();
+    CHECK_CUDA(cudaStreamSynchronize(state->stream));
+
+    CHECK_CUDA(cudaEventRecord(start, state->stream));
+    for (int i = 0; i < num_steps; ++i) run_one_decode_step();
+    CHECK_CUDA(cudaEventRecord(stop, state->stream));
+    CHECK_CUDA(cudaEventSynchronize(stop));
+
+    float total_ms = 0.0f;
+    CHECK_CUDA(cudaEventElapsedTime(&total_ms, start, stop));
+    CHECK_CUDA(cudaEventDestroy(start));
+    CHECK_CUDA(cudaEventDestroy(stop));
+
+    return total_ms / num_steps;
+}
+
+size_t qwen35_engine_get_vram_bytes(void* handle) {
+    Qwen35EngineState* state = (Qwen35EngineState*)handle;
+    return state->total_vram_bytes;
+}
+
 void qwen35_engine_destroy(void* handle) {
     Qwen35EngineState* state = (Qwen35EngineState*)handle;
-    CHECK_CUDA(cudaGraphExecDestroy(state->graph_exec));
-    CHECK_CUDA(cudaGraphDestroy(state->graph));
+    if (!state->is_sweep) {
+        CHECK_CUDA(cudaGraphExecDestroy(state->graph_exec));
+        CHECK_CUDA(cudaGraphDestroy(state->graph));
+    }
     CHECK_CUDA(cudaStreamDestroy(state->stream));
     CHECK_CUDA(cudaFree(state->d_state_arena_fp8));
     CHECK_CUDA(cudaFree(state->d_paged_k_pool_fp8));
@@ -1431,5 +1767,21 @@ void qwen35_engine_destroy(void* handle) {
     CHECK_CUDA(cudaFree(state->d_lm_head_weights));
     CHECK_CUDA(cudaFree(state->d_scales));
     CHECK_CUDA(cudaFree(state->d_mins));
+
+    if (state->is_sweep) {
+        CHECK_CUDA(cudaFree(state->d_split_max));
+        CHECK_CUDA(cudaFree(state->d_split_sum));
+        CHECK_CUDA(cudaFree(state->d_split_accum));
+        CHECK_CUDA(cudaFree(state->d_qkv_prefill));
+        CHECK_CUDA(cudaFree(state->d_gate_prefill));
+        CHECK_CUDA(cudaFree(state->d_alpha_prefill));
+        CHECK_CUDA(cudaFree(state->d_beta_prefill));
+        CHECK_CUDA(cudaFree(state->d_out_prefill));
+        CHECK_CUDA(cudaFree(state->d_q_prefill));
+        CHECK_CUDA(cudaFree(state->d_k_prefill));
+        CHECK_CUDA(cudaFree(state->d_v_prefill));
+        CHECK_CUDA(cudaFree(state->d_head_scales));
+    }
+
     free(state);
 }

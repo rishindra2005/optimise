@@ -37,6 +37,12 @@ float qwen35_engine_benchmark_graph(void* handle, int num_steps);
 // Detailed component breakdown profiler
 void qwen35_engine_profile_breakdown(void* handle);
 
+// Comprehensive sweep benchmarking API
+void* qwen35_engine_init_sweep(int batch_size, int max_seq_len);
+float qwen35_engine_benchmark_prefill(void* handle, int seq_len);
+float qwen35_engine_benchmark_decode_sweep(void* handle, int num_steps, int current_seq_len);
+size_t qwen35_engine_get_vram_bytes(void* handle);
+
 #ifdef __cplusplus
 }
 #endif
