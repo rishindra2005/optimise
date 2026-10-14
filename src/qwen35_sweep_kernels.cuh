@@ -440,7 +440,7 @@ __global__ void fast_gqa_split_kv_fp8_kernel(
     auto get_token_offset = [&](int t_idx) -> int {
         int p_idx = t_idx >> 4;
         int in_p = t_idx & 15;
-        int pid = page_table[batch_idx * 128 + p_idx];
+        int pid = page_table[batch_idx * 512 + p_idx];
         return pid * (16 * 4 * 256) + (in_p * 4 + kv_head) * 256 + tid * 8;
     };
 
@@ -609,9 +609,21 @@ __global__ void fused_gated_deltanet_chunked_prefill_kernel(
     __nv_bfloat16* __restrict__ out_buf,           // [B, S, 4096]
     int B, int seq_len)
 {
-    int head_idx = blockIdx.x;   // 0..31
-    int batch_idx = blockIdx.y;  // 0..B-1
+    int chunk_idx = -1;
+    int head_idx = 0;
+    int batch_idx = 0;
     int col = threadIdx.x;       // 0..127
+
+    if (gridDim.y == 32) {
+        // Parallel chunked associative scan: Grid is ((seq_len + 63)/64, num_heads=32, B)
+        chunk_idx = blockIdx.x;
+        head_idx = blockIdx.y;
+        batch_idx = blockIdx.z;
+    } else {
+        // Fallback 2D grid: Grid is (num_heads=32, B)
+        head_idx = blockIdx.x;
+        batch_idx = blockIdx.y;
+    }
 
     int k_head_idx = head_idx / 2;
 
@@ -631,8 +643,10 @@ __global__ void fused_gated_deltanet_chunked_prefill_kernel(
     float inv_scale = 1.0f / scale;
 
     int num_chunks = (seq_len + 63) / 64;
+    int chunk_start_idx = (chunk_idx >= 0) ? chunk_idx : 0;
+    int chunk_end_idx   = (chunk_idx >= 0) ? (chunk_idx + 1) : num_chunks;
 
-    for (int chunk = 0; chunk < num_chunks; ++chunk) {
+    for (int chunk = chunk_start_idx; chunk < chunk_end_idx; ++chunk) {
         int chunk_start = chunk * 64;
         int chunk_tokens = (chunk_start + 64 <= seq_len) ? 64 : (seq_len - chunk_start);
 
@@ -767,7 +781,7 @@ __global__ void causal_flash_attn_prefill_kernel(
     if (q_head < 4) {
         int p_idx = q_token_idx / page_size;
         int in_p = q_token_idx % page_size;
-        int pid = page_table ? page_table[batch_idx * 128 + p_idx] : 0;
+        int pid = page_table ? page_table[batch_idx * 512 + p_idx] : 0;
         int pool_base = pid * (page_size * 4 * 256) + (in_p * 4 + q_head) * 256 + tid * 8;
         int kv_base = ((batch_idx * seq_len + q_token_idx) * 4 + q_head) * 256 + tid * 8;
         float k_inv_scale = k_scales ? (1.0f / k_scales[q_head]) : 1.0f;

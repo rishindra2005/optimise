@@ -10,6 +10,9 @@ High-performance, bare-metal CUDA inference engine and micro-benchmarking suite 
   - Full C/C++ engine runtime interfacing via ctypes/C ABI.
   - Zero Python-overhead forward pass inside a persistent CUDA Graph.
   - Layer-level pipelining and L2 cache persistence targeting AD106 (32MB L2 cache).
+  - **1,000+ Tokens/Sec Barrier Broken**: 1,078.65 tok/s at $B=32$ (6.02x vs vLLM, 24.91x vs Ollama) and 796.75 tok/s at $B=16$.
+  - Single-user $B=1$ decode: 58.88 tok/s sustaining 246.0 GB/s (96.1% GDDR6 bus peak).
+  - Detailed telemetry and hardware audit report: [`bare_metal_cuda_engine_benchmark_report.md`](file:///home/rishi/Desktop/tmp/optimise/benchmarks/bare_metal_cuda_engine_benchmark_report.md).
 - **Custom sm_89 Tensor Core & Micro-benchmarks**:
   - `bench_fused_gated_deltanet`: Fused SSM / DeltaNet recurrent state update kernel.
   - `bench_fused_gqa_gate_paged`: Flash-decoding styled fused Grouped Query Attention with paged KV-cache and FP8 dequantization.
@@ -23,6 +26,9 @@ High-performance, bare-metal CUDA inference engine and micro-benchmarking suite 
   - `bench_prefill_and_long_context`: Chunked prefill & long-context Flash-Decoding benchmark.
   - `bench_w4a16_dynamic_and_prefill`: Dynamic batch/seq-len W4A16 GEMM with stream-K tile decomposition.
 - **Repacking & Optimization Tools (`tools/`)**:
+  - `test_b32_dual_hmma.cu`: Dual HMMA $M=32$ micro-tile execution test harness.
+  - `test_agent3_fused_elementwise.cu`: Multi-operator elementwise fusion benchmark.
+  - `test_l2_aliasing.cu`: Persistent L2 memory window aliasing and cache set-aside verification.
   - `repack_gguf_to_marlin.py`: Weight repacking script for Marlin format.
   - `repack_gguf_sm89.cu`: Fast GGUF weight transformation for sm_89 memory layouts.
   - `sweep_shapes.cu`: Performance sweep over M/N/K GEMM tiles.
@@ -50,6 +56,9 @@ High-performance, bare-metal CUDA inference engine and micro-benchmarking suite 
 ├── src/                     # Core inference engine
 │   ├── qwen35_sm89_engine.cu
 │   ├── qwen35_sm89_engine.h
+│   ├── qwen35_b32_dual_hmma.cuh
+│   ├── qwen35_fused_elementwise.cuh
+│   ├── qwen35_l2_aliasing.cuh
 │   └── qwen35_sweep_kernels.cuh
 ├── tools/                   # Weight repacking and test utilities
 │   ├── repack_gguf_sm89.cu

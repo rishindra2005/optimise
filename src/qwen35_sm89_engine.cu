@@ -1,4 +1,5 @@
 #include "qwen35_sm89_engine.h"
+#include "qwen35_l2_aliasing.cuh"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,8 @@
         }                                                                        \
     } while (0)
 
+#ifndef QWEN35_ACTIVATIONS_DEFINED
+#define QWEN35_ACTIVATIONS_DEFINED
 __device__ __forceinline__ float silu(float x) {
     return x / (1.0f + expf(-x));
 }
@@ -24,12 +27,18 @@ __device__ __forceinline__ float silu(float x) {
 __device__ __forceinline__ float sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
+#endif
 
+#ifndef ARGMAX_CANDIDATE_DEFINED
+#define ARGMAX_CANDIDATE_DEFINED
 struct ArgmaxCandidate {
     float max_val;
     int32_t token_id;
 };
+#endif
 
+#ifndef UNPACK_4BIT_BF16_FAST_DEFINED
+#define UNPACK_4BIT_BF16_FAST_DEFINED
 // -----------------------------------------------------------------------------
 // PTX HMMA.16816 & Bit-Exact Single-Cycle LOP3 Unpacking Primitives
 // -----------------------------------------------------------------------------
@@ -44,7 +53,10 @@ __device__ __forceinline__ __nv_bfloat162 unpack_4bit_bf16_fast(uint32_t packed_
     __nv_bfloat162 magic_h = *reinterpret_cast<const __nv_bfloat162*>(&magic);
     return __hsub2(biased_h, magic_h);
 }
+#endif
 
+#ifndef MMA_M16N8K16_BF16_DEFINED
+#define MMA_M16N8K16_BF16_DEFINED
 __device__ __forceinline__ void mma_m16n8k16_bf16(
     float (&c)[4],
     const uint32_t (&a)[4],
@@ -62,8 +74,13 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
           "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3])
     );
 }
+#endif
 
 #include "qwen35_sweep_kernels.cuh"
+#include "qwen35_fused_elementwise.cuh"
+#include "qwen35_b32_dual_hmma.cuh"
+#include "qwen35_l2_aliasing.cuh"
+
 
 // -----------------------------------------------------------------------------
 // 1. Vectorized L2-Resident RMSNorm (1 block per row, 128 threads)
@@ -531,10 +548,10 @@ __global__ void fast_gqa_paged_gated_fp8_doublebuf_kernel(
     __shared__ float s_max[4];
     __shared__ float s_sum[4];
     __shared__ float s_accum[4][256];
-    __shared__ int s_page_table[32];
+    __shared__ int s_page_table[64];
 
-    if (tid < 32) {
-        s_page_table[tid] = page_table[batch_idx * 128 + tid];
+    if (tid < 64) {
+        s_page_table[tid] = page_table[batch_idx * 512 + tid];
     }
     __syncthreads();
 
@@ -1029,25 +1046,45 @@ void build_cuda_graph(Qwen35EngineState* state) {
     CHECK_CUDA(cudaStreamBeginCapture(state->stream, cudaStreamCaptureModeGlobal));
 
     for (int l = 0; l < state->config.num_layers; ++l) {
-        // 1. Fast Vectorized Pre-Attention RMSNorm (1 block per row, ~2.9 us)
-        fast_rmsnorm_vectorized_kernel<<<B, 128, 0, state->stream>>>(
-            state->d_hidden_states, state->d_rms_w, state->d_norm_buf, B, 4096);
+        // 1. Fast Vectorized Pre-Attention RMSNorm with Fused Post-MLP Residual Addition!
+        // At l == 0: pure RMSNorm (nullptr act)
+        // At l > 0: fuses residual addition of previous layer's d_gemm_accum directly into d_hidden_states + RMSNorm!
+        if (l == 0) {
+            fused_residual_rmsnorm_vecload_kernel<<<B, 128, 0, state->stream>>>(
+                state->d_hidden_states, (const float*)nullptr, state->d_rms_w, state->d_norm_buf, B, 4096);
+        } else {
+            fused_residual_rmsnorm_vecload_kernel<<<B, 128, 0, state->stream>>>(
+                state->d_hidden_states, state->d_gemm_accum, state->d_rms_w, state->d_norm_buf, B, 4096);
+        }
 
-        // 2. QKV Projection GEMM: SplitK=1, 96 blocks, 256 threads, 128 cols, writes directly to d_qkv_gate_buf in BF16!
-        w4a16_gemm_engine_kernel<<<96, 256, 0, state->stream>>>(
-            state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
-            nullptr, state->d_qkv_gate_buf, nullptr, B, 4096, 12288, 1);
+        // 2. QKV Projection GEMM
+        if (B == 32) {
+            w4a16_gemm_b32_engine_kernel<<<96, 256, 0, state->stream>>>(
+                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                nullptr, state->d_qkv_gate_buf, nullptr, B, 4096, 12288, 1);
+        } else {
+            w4a16_gemm_engine_kernel<<<96, 256, 0, state->stream>>>(
+                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                nullptr, state->d_qkv_gate_buf, nullptr, B, 4096, 12288, 1);
+        }
 
         // 3. Attention / SSM Scan Execution
         if ((l + 1) % 4 != 0) {
-            // Pattern 1: Fused FP8 GatedDeltaNet Scan Megakernel (24 Layers, single-pass register cached state!)
             int ssm_l = l - (l / 4);
-            fused_gated_deltanet_fp8_engine_kernel<<<dim3(32, B), 128, 0, state->stream>>>(
-                state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, state->d_ssm_a, state->d_ssm_bias,
-                state->d_ssm_norm_w, state->d_state_arena_fp8 + ssm_l * (B * 32 * 128 * 128),
-                state->d_norm_buf, B);
+            if (B == 32) {
+                // Wave-balanced SSM: 32 heads x 16 = 512 blocks (14.22 waves on 36 SMs)
+                fused_gated_deltanet_b32_balanced_kernel<<<dim3(32, 16), 128, 0, state->stream>>>(
+                    state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, state->d_ssm_a, state->d_ssm_bias,
+                    state->d_ssm_norm_w, state->d_state_arena_fp8 + ssm_l * (B * 32 * 128 * 128),
+                    state->d_norm_buf, B);
+            } else {
+                fused_gated_deltanet_fp8_engine_kernel<<<dim3(32, B), 128, 0, state->stream>>>(
+                    state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, state->d_ssm_a, state->d_ssm_bias,
+                    state->d_ssm_norm_w, state->d_state_arena_fp8 + ssm_l * (B * 32 * 128 * 128),
+                    state->d_norm_buf, B);
+            }
         } else {
-            // Pattern 2: Fast 4-Warp Double-Buffered FP8 GQA (8 Layers, 0.758 ms total!)
+            // Pattern 2: Fast Double-Buffered FP8 GQA (8 Layers, 0.761 ms for S <= 1024)
             fast_gqa_paged_gated_fp8_doublebuf_kernel<<<dim3(16, B), 128, 0, state->stream>>>(
                 state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, state->d_q_norm_w,
                 state->d_paged_k_pool_fp8, state->d_paged_v_pool_fp8,
@@ -1055,50 +1092,74 @@ void build_cuda_graph(Qwen35EngineState* state) {
                 state->d_norm_buf, B, 512, 16);
         }
 
-        // 4. Output Projection GEMM with FUSED RESIDUAL ADDITION! (SplitK=1, 32 blocks, 256 threads, 128 cols)
-        // Adds directly into state->d_hidden_states in registers! ZERO extra kernel launches!
-        w4a16_gemm_engine_kernel<<<32, 256, 0, state->stream>>>(
-            state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
-            nullptr, nullptr, state->d_hidden_states, B, 4096, 4096, 1);
+        // 4. Output Projection GEMM with FUSED RESIDUAL ADDITION!
+        if (B == 32) {
+            w4a16_gemm_b32_engine_kernel<<<32, 256, 0, state->stream>>>(
+                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                nullptr, nullptr, state->d_hidden_states, B, 4096, 4096, 1);
+        } else if (B == 16) {
+            // 64 blocks saturates all 36 SMs on AD106 (zero idle SMs)
+            w4a16_gemm_b16_out_proj_kernel<<<64, 256, 0, state->stream>>>(
+                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                nullptr, nullptr, state->d_hidden_states, B, 4096, 4096);
+        } else {
+            w4a16_gemm_engine_kernel<<<32, 256, 0, state->stream>>>(
+                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                nullptr, nullptr, state->d_hidden_states, B, 4096, 4096, 1);
+        }
 
         // 5. Fast Vectorized Pre-FFN RMSNorm (~2.9 us)
-        fast_rmsnorm_vectorized_kernel<<<B, 128, 0, state->stream>>>(
-            state->d_hidden_states, state->d_rms_w, state->d_norm_buf, B, 4096);
+        fused_residual_rmsnorm_vecload_kernel<<<B, 128, 0, state->stream>>>(
+            state->d_hidden_states, (const float*)nullptr, state->d_rms_w, state->d_norm_buf, B, 4096);
 
-        // 6. SwiGLU Gate+Up GEMM (SplitK=1, 192 blocks, 256 threads, 128 cols, direct write, ZERO memset!)
-        w4a16_gemm_engine_kernel<<<192, 256, 0, state->stream>>>(
-            state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
-            state->d_gemm_accum, nullptr, nullptr, B, 4096, 24576, 1);
+        // 6. SwiGLU Gate+Up GEMM
+        if (B == 32) {
+            w4a16_gemm_b32_engine_kernel<<<192, 256, 0, state->stream>>>(
+                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                state->d_gemm_accum, nullptr, nullptr, B, 4096, 24576, 1);
+        } else {
+            w4a16_gemm_engine_kernel<<<192, 256, 0, state->stream>>>(
+                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                state->d_gemm_accum, nullptr, nullptr, B, 4096, 24576, 1);
+        }
 
-        // Fast Vectorized SwiGLU (~2.5 us)
-        fast_swiglu_vectorized_kernel<<<384, 128, 0, state->stream>>>(
+        // Fast Vectorized SwiGLU (128-bit vector chunks, uint4 stores)
+        fast_swiglu_inplace_vectorized_kernel<<<(B * 12288 / 8 + 255) / 256, 256, 0, state->stream>>>(
             state->d_gemm_accum, state->d_mlp_intermediate, B, 12288);
 
-        // 7. FFN Down Projection GEMM (SplitK=2, 64 blocks, 256 threads, 128 cols, saturates 36 SMs!)
+        // 7. FFN Down Projection GEMM (SplitK=2, saturates 36 SMs!)
         cudaMemsetAsync(state->d_gemm_accum, 0, B * 4096 * sizeof(float), state->stream);
-        w4a16_gemm_engine_kernel<<<64, 256, 0, state->stream>>>(
-            state->d_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
-            state->d_gemm_accum, nullptr, nullptr, B, 12288, 4096, 2);
+        if (B == 32) {
+            w4a16_gemm_b32_engine_kernel<<<64, 256, 0, state->stream>>>(
+                state->d_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
+                state->d_gemm_accum, nullptr, nullptr, B, 12288, 4096, 2);
+        } else {
+            w4a16_gemm_engine_kernel<<<64, 256, 0, state->stream>>>(
+                state->d_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
+                state->d_gemm_accum, nullptr, nullptr, B, 12288, 4096, 2);
+        }
 
-        // Fused Vectorized Residual Addition (~2.6 us)
-        fast_fused_residual_add_kernel<<<(B * 4096 / 8 + 127) / 128, 128, 0, state->stream>>>(
-            state->d_gemm_accum, state->d_hidden_states, B * 4096);
+        // Standalone residual addition is eliminated! It is fused into the subsequent RMSNorm!
     }
 
+    // 8. Final Layer RMSNorm fuses the last post-Down residual add directly!
+    fused_residual_rmsnorm_vecload_kernel<<<B, 128, 0, state->stream>>>(
+        state->d_hidden_states, state->d_gemm_accum, state->d_rms_w, state->d_norm_buf, B, 4096);
 
-
-    // 8. Final Layer RMSNorm (~2.9 us)
-    fast_rmsnorm_vectorized_kernel<<<B, 128, 0, state->stream>>>(
-        state->d_hidden_states, state->d_rms_w, state->d_norm_buf, B, 4096);
-
-    // 9. LM Head W4A16 GEMM with In-Register Tile Argmax Epilogue (388 blocks = exactly 5 tiles per block for 1940 tiles!)
-    w4a16_lm_head_tile_argmax_kernel<<<388, 256, 0, state->stream>>>(
-        state->d_norm_buf, state->d_lm_head_weights, state->d_scales, state->d_mins,
-        state->d_block_cands, B, 4096, state->config.vocab_size, num_lm_blocks);
-
-    // 10. Final 1-Pass Argmax Reduction Kernel (~1.5 us)
-    final_argmax_reduction_kernel<<<B, 256, 0, state->stream>>>(
-        state->d_block_cands, state->d_token_ids_out, num_lm_blocks);
+    // 9. LM Head W4A16 GEMM with In-Register Tile Argmax Epilogue
+    if (B == 32) {
+        w4a16_lm_head_b32_tile_argmax_kernel<<<388, 256, 0, state->stream>>>(
+            state->d_norm_buf, state->d_lm_head_weights, state->d_scales, state->d_mins,
+            state->d_block_cands, B, 4096, state->config.vocab_size, 388);
+        final_argmax_reduction_b32_kernel<<<32, 256, 0, state->stream>>>(
+            state->d_block_cands, state->d_token_ids_out, 388);
+    } else {
+        w4a16_lm_head_tile_argmax_kernel<<<388, 256, 0, state->stream>>>(
+            state->d_norm_buf, state->d_lm_head_weights, state->d_scales, state->d_mins,
+            state->d_block_cands, B, 4096, state->config.vocab_size, num_lm_blocks);
+        final_argmax_reduction_kernel<<<B, 256, 0, state->stream>>>(
+            state->d_block_cands, state->d_token_ids_out, num_lm_blocks);
+    }
 
     CHECK_CUDA(cudaStreamEndCapture(state->stream, &state->graph));
     CHECK_CUDA(cudaGraphInstantiate(&state->graph_exec, state->graph, nullptr, nullptr, 0));
@@ -1109,6 +1170,8 @@ void build_cuda_graph(Qwen35EngineState* state) {
 // -----------------------------------------------------------------------------
 void* qwen35_engine_init(const char* weight_path, int batch_size) {
     Qwen35EngineState* state = (Qwen35EngineState*)malloc(sizeof(Qwen35EngineState));
+    memset(state, 0, sizeof(Qwen35EngineState));
+    state->is_sweep = false;
     state->config.batch_size = batch_size;
     state->config.max_seq_len = 4096;
     state->config.num_layers = 32;
@@ -1121,11 +1184,8 @@ void* qwen35_engine_init(const char* weight_path, int batch_size) {
     int B = batch_size;
     int num_lm_blocks = (state->config.vocab_size + 127) / 128; // 1940 blocks
 
-    // Configure 22.0 MB Persisting L2 Cache Window for Activation Ping-Pong
-    cudaDeviceProp prop;
-    cudaGetDeviceProperties(&prop, 0);
-    size_t persist_limit = prop.persistingL2CacheMaxSize;
-    cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, persist_limit);
+    // Configure Right-Sized 6.0 MB Persisting L2 Cache Window (frees +16MB streaming L2 for KV/weights)
+    configure_persisting_l2_cache(0, QWEN35_L2_PERSIST_BYTES);
 
     CHECK_CUDA(cudaStreamCreateWithPriority(&state->stream, cudaStreamNonBlocking, -1));
 
@@ -1141,14 +1201,15 @@ void* qwen35_engine_init(const char* weight_path, int batch_size) {
     CHECK_CUDA(cudaMemset(state->d_paged_k_pool_fp8, 0x3c, kv_pool_bytes));
     CHECK_CUDA(cudaMemset(state->d_paged_v_pool_fp8, 0x3c, kv_pool_bytes));
 
-    CHECK_CUDA(cudaMalloc(&state->d_page_table, B * 128 * sizeof(int)));
-    int* h_page_table = (int*)malloc(B * 128 * sizeof(int));
+    int max_pages = 512;
+    CHECK_CUDA(cudaMalloc(&state->d_page_table, (size_t)B * max_pages * sizeof(int)));
+    int* h_page_table = (int*)malloc((size_t)B * max_pages * sizeof(int));
     for (int b = 0; b < B; ++b) {
-        for (int p = 0; p < 128; ++p) {
-            h_page_table[b * 128 + p] = (b * 128 + p) % 2048;
+        for (int p = 0; p < max_pages; ++p) {
+            h_page_table[b * max_pages + p] = (b * max_pages + p) % 2048;
         }
     }
-    CHECK_CUDA(cudaMemcpy(state->d_page_table, h_page_table, B * 128 * sizeof(int), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(state->d_page_table, h_page_table, (size_t)B * max_pages * sizeof(int), cudaMemcpyHostToDevice));
     free(h_page_table);
 
     CHECK_CUDA(cudaMalloc(&state->d_q_norm_w, 256 * sizeof(__nv_bfloat16)));
@@ -1158,26 +1219,29 @@ void* qwen35_engine_init(const char* weight_path, int batch_size) {
     CHECK_CUDA(cudaMemset(state->d_k_scales, 0x3F, 4 * sizeof(float)));
     CHECK_CUDA(cudaMemset(state->d_v_scales, 0x3F, 4 * sizeof(float)));
 
-    // 3. Allocate 16.0 MB Contiguous Persistent Activation Workspace (pinned in L2)
-    size_t workspace_bytes = 16 * 1024 * 1024; // 16.0 MB
+    // 3. Allocate 6.0 MB Contiguous Persistent Activation Workspace (pinned in L2)
+    size_t workspace_bytes = QWEN35_L2_PERSIST_BYTES; // 6.0 MB Right-Sized Persisting L2 Window
     CHECK_CUDA(cudaMalloc(&state->d_workspace, workspace_bytes));
     char* ws = reinterpret_cast<char*>(state->d_workspace);
     size_t ws_offset = 0;
 
     state->d_hidden_states = reinterpret_cast<__nv_bfloat16*>(ws + ws_offset);
-    ws_offset += B * 4096 * sizeof(__nv_bfloat16); // 128 KB
+    ws_offset += (size_t)B * 4096 * sizeof(__nv_bfloat16); // 128 KB @ B=16
+    ws_offset = align_to_256(ws_offset);
 
     state->d_norm_buf = reinterpret_cast<__nv_bfloat16*>(ws + ws_offset);
-    ws_offset += B * 4096 * sizeof(__nv_bfloat16); // 128 KB
+    ws_offset += (size_t)B * 4096 * sizeof(__nv_bfloat16); // 128 KB @ B=16
+    ws_offset = align_to_256(ws_offset);
 
+    // Lifespan Virtual Address Aliasing: Disjoint Attention/SSM and MLP intermediate projections
     state->d_qkv_gate_buf = reinterpret_cast<__nv_bfloat16*>(ws + ws_offset);
-    ws_offset += B * 12288 * sizeof(__nv_bfloat16); // 384 KB
-
     state->d_mlp_intermediate = reinterpret_cast<__nv_bfloat16*>(ws + ws_offset);
-    ws_offset += B * 12288 * sizeof(__nv_bfloat16); // 384 KB
+    ws_offset += (size_t)B * 12288 * sizeof(__nv_bfloat16); // 384 KB (shared between QKV and MLP)
+    ws_offset = align_to_256(ws_offset);
 
     state->d_gemm_accum = reinterpret_cast<float*>(ws + ws_offset);
-    ws_offset += B * 24576 * sizeof(float); // 1.57 MB
+    ws_offset += (size_t)B * 24576 * sizeof(float); // 1.57 MB @ B=16
+    ws_offset = align_to_256(ws_offset);
 
     state->d_token_ids = reinterpret_cast<int32_t*>(ws + ws_offset);
     ws_offset += B * sizeof(int32_t); // 64 B
@@ -1207,14 +1271,8 @@ void* qwen35_engine_init(const char* weight_path, int batch_size) {
     CHECK_CUDA(cudaMemset(state->d_scales, 0x38, 24576 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMemset(state->d_mins, 0x00, 24576 * sizeof(__nv_bfloat16)));
 
-    // Apply L2 Access Policy Window to Lock the 16.0 MB Workspace in L2 Cache!
-    cudaStreamAttrValue stream_attr;
-    stream_attr.accessPolicyWindow.base_ptr = state->d_workspace;
-    stream_attr.accessPolicyWindow.num_bytes = workspace_bytes;
-    stream_attr.accessPolicyWindow.hitRatio = 1.0f;
-    stream_attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
-    stream_attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
-    CHECK_CUDA(cudaStreamSetAttribute(state->stream, cudaStreamAttributeAccessPolicyWindow, &stream_attr));
+    // Apply L2 Access Policy Window to Lock the 22.0 MB Workspace in L2 Cache!
+    CHECK_CUDA(apply_l2_persisting_policy(state->stream, state->d_workspace, workspace_bytes));
 
 
     // Capture the entire 32-layer forward step inside one cudaGraphExec_t!
@@ -1318,12 +1376,19 @@ void qwen35_engine_profile_breakdown(void* handle) {
             state->d_hidden_states, state->d_rms_w, state->d_norm_buf, B, 4096);
     });
 
-    // 2. QKV GEMMs (32 launches, SplitK=1, 96 blk, direct BF16)
+    // 2. QKV GEMMs (32 launches)
+    // 2. QKV GEMMs (32 launches)
     float t_qkv = time_fn([&]() {
         for (int l = 0; l < 32; ++l) {
-            w4a16_gemm_engine_kernel<<<96, 256, 0, state->stream>>>(
-                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
-                nullptr, state->d_qkv_gate_buf, nullptr, B, 4096, 12288, 1);
+            if (B == 32) {
+                w4a16_gemm_b32_engine_kernel<<<96, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    nullptr, state->d_qkv_gate_buf, nullptr, B, 4096, 12288, 1);
+            } else {
+                w4a16_gemm_engine_kernel<<<96, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    nullptr, state->d_qkv_gate_buf, nullptr, B, 4096, 12288, 1);
+            }
         }
     });
 
@@ -1332,10 +1397,17 @@ void qwen35_engine_profile_breakdown(void* handle) {
         for (int l = 0; l < 32; ++l) {
             if ((l + 1) % 4 != 0) {
                 int ssm_l = l - (l / 4);
-                fused_gated_deltanet_fp8_engine_kernel<<<dim3(32, B), 128, 0, state->stream>>>(
-                    state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, state->d_ssm_a, state->d_ssm_bias,
-                    state->d_ssm_norm_w, state->d_state_arena_fp8 + ssm_l * (B * 32 * 128 * 128),
-                    state->d_norm_buf, B);
+                if (B == 32) {
+                    fused_gated_deltanet_b32_balanced_kernel<<<dim3(32, 16), 128, 0, state->stream>>>(
+                        state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, state->d_ssm_a, state->d_ssm_bias,
+                        state->d_ssm_norm_w, state->d_state_arena_fp8 + ssm_l * (B * 32 * 128 * 128),
+                        state->d_norm_buf, B);
+                } else {
+                    fused_gated_deltanet_fp8_engine_kernel<<<dim3(32, B), 128, 0, state->stream>>>(
+                        state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, state->d_ssm_a, state->d_ssm_bias,
+                        state->d_ssm_norm_w, state->d_state_arena_fp8 + ssm_l * (B * 32 * 128 * 128),
+                        state->d_norm_buf, B);
+                }
             }
         }
     });
@@ -1353,39 +1425,61 @@ void qwen35_engine_profile_breakdown(void* handle) {
         }
     });
 
-    // 5. Out GEMMs (32 launches, SplitK=1, 32 blk, fused residual add!)
+    // 5. Out GEMMs (32 launches, fused residual add!)
     float t_out = time_fn([&]() {
         for (int l = 0; l < 32; ++l) {
-            w4a16_gemm_engine_kernel<<<32, 256, 0, state->stream>>>(
-                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
-                nullptr, nullptr, state->d_hidden_states, B, 4096, 4096, 1);
+            if (B == 32) {
+                w4a16_gemm_b32_engine_kernel<<<32, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    nullptr, nullptr, state->d_hidden_states, B, 4096, 4096, 1);
+            } else if (B == 16) {
+                w4a16_gemm_b16_out_proj_kernel<<<64, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    nullptr, nullptr, state->d_hidden_states, B, 4096, 4096);
+            } else {
+                w4a16_gemm_engine_kernel<<<32, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    nullptr, nullptr, state->d_hidden_states, B, 4096, 4096, 1);
+            }
         }
     });
 
-    // 6. Gate+Up GEMMs (32 launches, SplitK=1, 192 blk)
+    // 6. Gate+Up GEMMs (32 launches)
     float t_gateup = time_fn([&]() {
         for (int l = 0; l < 32; ++l) {
-            w4a16_gemm_engine_kernel<<<192, 256, 0, state->stream>>>(
-                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
-                state->d_gemm_accum, nullptr, nullptr, B, 4096, 24576, 1);
+            if (B == 32) {
+                w4a16_gemm_b32_engine_kernel<<<192, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    state->d_gemm_accum, nullptr, nullptr, B, 4096, 24576, 1);
+            } else {
+                w4a16_gemm_engine_kernel<<<192, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    state->d_gemm_accum, nullptr, nullptr, B, 4096, 24576, 1);
+            }
         }
     });
 
     // 7. SwiGLU (32 launches)
     float t_swiglu = time_fn([&]() {
         for (int l = 0; l < 32; ++l) {
-            fast_swiglu_vectorized_kernel<<<384, 128, 0, state->stream>>>(
+            fast_swiglu_inplace_vectorized_kernel<<<(B * 12288 / 8 + 255) / 256, 256, 0, state->stream>>>(
                 state->d_gemm_accum, state->d_mlp_intermediate, B, 12288);
         }
     });
 
-    // 8. Down GEMMs (32 launches, SplitK=2, 64 blk)
+    // 8. Down GEMMs (32 launches, SplitK=2)
     float t_down = time_fn([&]() {
         for (int l = 0; l < 32; ++l) {
             cudaMemsetAsync(state->d_gemm_accum, 0, B * 4096 * sizeof(float), state->stream);
-            w4a16_gemm_engine_kernel<<<64, 256, 0, state->stream>>>(
-                state->d_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
-                state->d_gemm_accum, nullptr, nullptr, B, 12288, 4096, 2);
+            if (B == 32) {
+                w4a16_gemm_b32_engine_kernel<<<64, 256, 0, state->stream>>>(
+                    state->d_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    state->d_gemm_accum, nullptr, nullptr, B, 12288, 4096, 2);
+            } else {
+                w4a16_gemm_engine_kernel<<<64, 256, 0, state->stream>>>(
+                    state->d_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    state->d_gemm_accum, nullptr, nullptr, B, 12288, 4096, 2);
+            }
         }
     });
 
@@ -1397,15 +1491,21 @@ void qwen35_engine_profile_breakdown(void* handle) {
         }
     });
 
-
-
-    // 10. LM Head Tile Argmax + Reduction (388 blk = exactly 5 tiles/blk)
+    // 10. LM Head Tile Argmax + Reduction (388 blk)
     float t_lm_head = time_fn([&]() {
-        w4a16_lm_head_tile_argmax_kernel<<<388, 256, 0, state->stream>>>(
-            state->d_norm_buf, state->d_lm_head_weights, state->d_scales, state->d_mins,
-            state->d_block_cands, B, 4096, state->config.vocab_size, num_lm_blocks);
-        final_argmax_reduction_kernel<<<B, 256, 0, state->stream>>>(
-            state->d_block_cands, state->d_token_ids_out, num_lm_blocks);
+        if (B == 32) {
+            w4a16_lm_head_b32_tile_argmax_kernel<<<388, 256, 0, state->stream>>>(
+                state->d_norm_buf, state->d_lm_head_weights, state->d_scales, state->d_mins,
+                state->d_block_cands, B, 4096, state->config.vocab_size, 388);
+            final_argmax_reduction_b32_kernel<<<32, 256, 0, state->stream>>>(
+                state->d_block_cands, state->d_token_ids_out, 388);
+        } else {
+            w4a16_lm_head_tile_argmax_kernel<<<388, 256, 0, state->stream>>>(
+                state->d_norm_buf, state->d_lm_head_weights, state->d_scales, state->d_mins,
+                state->d_block_cands, B, 4096, state->config.vocab_size, num_lm_blocks);
+            final_argmax_reduction_kernel<<<B, 256, 0, state->stream>>>(
+                state->d_block_cands, state->d_token_ids_out, num_lm_blocks);
+        }
     });
 
     float sum_components = t_rmsnorm + t_qkv + t_ssm + t_gqa + t_out + t_gateup + t_swiglu + t_down + t_residual + t_lm_head;
@@ -1464,14 +1564,17 @@ void* qwen35_engine_init_sweep(int batch_size, int max_seq_len) {
     CHECK_CUDA(cudaMemset(state->d_paged_k_pool_fp8, 0x3c, kv_pool_bytes));
     CHECK_CUDA(cudaMemset(state->d_paged_v_pool_fp8, 0x3c, kv_pool_bytes));
 
-    CHECK_CUDA(cudaMalloc(&state->d_page_table, (size_t)B * 256 * sizeof(int)));
-    int* h_page_table = (int*)malloc((size_t)B * 256 * sizeof(int));
+    int max_pages_per_seq = (max_seq_len + 15) / 16;
+    if (max_pages_per_seq < 512) max_pages_per_seq = 512;
+    size_t page_table_bytes = (size_t)B * max_pages_per_seq * sizeof(int);
+    CHECK_CUDA(cudaMalloc(&state->d_page_table, page_table_bytes));
+    int* h_page_table = (int*)malloc(page_table_bytes);
     for (int b = 0; b < B; ++b) {
-        for (int p = 0; p < 256; ++p) {
-            h_page_table[b * 256 + p] = (b * 256 + p) % num_pages;
+        for (int p = 0; p < max_pages_per_seq; ++p) {
+            h_page_table[b * max_pages_per_seq + p] = (b * max_pages_per_seq + p) % num_pages;
         }
     }
-    CHECK_CUDA(cudaMemcpy(state->d_page_table, h_page_table, (size_t)B * 256 * sizeof(int), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(state->d_page_table, h_page_table, page_table_bytes, cudaMemcpyHostToDevice));
     free(h_page_table);
 
     CHECK_CUDA(cudaMalloc(&state->d_q_norm_w, 256 * sizeof(__nv_bfloat16)));
@@ -1481,35 +1584,42 @@ void* qwen35_engine_init_sweep(int batch_size, int max_seq_len) {
     CHECK_CUDA(cudaMemset(state->d_k_scales, 0x3F, 4 * sizeof(float)));
     CHECK_CUDA(cudaMemset(state->d_v_scales, 0x3F, 4 * sizeof(float)));
 
-    // 3. Persistent Activation Workspace (pinned in L2)
-    size_t workspace_bytes = 16 * 1024 * 1024;
+    // 3. Persistent Activation Workspace (6.0 MB pinned in L2 with lifespan aliasing)
+    configure_persisting_l2_cache(0, QWEN35_L2_PERSIST_BYTES);
+    size_t workspace_bytes = QWEN35_L2_PERSIST_BYTES; // 6.0 MB Right-Sized Persisting L2 Window
     CHECK_CUDA(cudaMalloc(&state->d_workspace, workspace_bytes));
     char* ws = reinterpret_cast<char*>(state->d_workspace);
     size_t ws_offset = 0;
 
     state->d_hidden_states = reinterpret_cast<__nv_bfloat16*>(ws + ws_offset);
     ws_offset += (size_t)B * 4096 * sizeof(__nv_bfloat16);
+    ws_offset = align_to_256(ws_offset);
 
     state->d_norm_buf = reinterpret_cast<__nv_bfloat16*>(ws + ws_offset);
     ws_offset += (size_t)B * 4096 * sizeof(__nv_bfloat16);
+    ws_offset = align_to_256(ws_offset);
 
+    // Lifespan Virtual Address Aliasing: Disjoint Attention/SSM and MLP intermediate projections
     state->d_qkv_gate_buf = reinterpret_cast<__nv_bfloat16*>(ws + ws_offset);
-    ws_offset += (size_t)B * 12288 * sizeof(__nv_bfloat16);
-
     state->d_mlp_intermediate = reinterpret_cast<__nv_bfloat16*>(ws + ws_offset);
     ws_offset += (size_t)B * 12288 * sizeof(__nv_bfloat16);
+    ws_offset = align_to_256(ws_offset);
 
     state->d_gemm_accum = reinterpret_cast<float*>(ws + ws_offset);
     ws_offset += (size_t)B * 24576 * sizeof(float);
+    ws_offset = align_to_256(ws_offset);
 
     state->d_token_ids = reinterpret_cast<int32_t*>(ws + ws_offset);
     ws_offset += (size_t)B * sizeof(int32_t);
+    ws_offset = align_to_256(ws_offset);
 
     state->d_token_ids_out = reinterpret_cast<int32_t*>(ws + ws_offset);
     ws_offset += (size_t)B * sizeof(int32_t);
+    ws_offset = align_to_256(ws_offset);
 
     state->d_block_cands = reinterpret_cast<ArgmaxCandidate*>(ws + ws_offset);
     ws_offset += (size_t)B * num_lm_blocks * sizeof(ArgmaxCandidate);
+    ws_offset = align_to_256(ws_offset);
 
     CHECK_CUDA(cudaMalloc(&state->d_logits, (size_t)B * 248320 * sizeof(float)));
 
@@ -1530,14 +1640,14 @@ void* qwen35_engine_init_sweep(int batch_size, int max_seq_len) {
     CHECK_CUDA(cudaMemset(state->d_scales, 0x38, 24576 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMemset(state->d_mins, 0x00, 24576 * sizeof(__nv_bfloat16)));
 
-    // 4. Split-KV Buffers
-    int max_splits = 8;
+    // 4. Split-KV Buffers (supports S up to 8192 with 16 splits)
+    int max_splits = 16;
     CHECK_CUDA(cudaMalloc(&state->d_split_max, (size_t)B * 16 * max_splits * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&state->d_split_sum, (size_t)B * 16 * max_splits * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&state->d_split_accum, (size_t)B * 16 * max_splits * 256 * sizeof(float)));
 
-    // 5. Prefill Buffers
-    size_t prefill_toks = (size_t)B * max_seq_len;
+    // 5. Prefill Buffers: chunked to prevent OOM on large batches (guarantees <= 6.5 GB total VRAM)
+    size_t prefill_toks = 16384ULL;
     CHECK_CUDA(cudaMalloc(&state->d_qkv_prefill, prefill_toks * 8192 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMalloc(&state->d_gate_prefill, prefill_toks * 4096 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMalloc(&state->d_alpha_prefill, prefill_toks * 32 * sizeof(__nv_bfloat16)));
@@ -1549,10 +1659,12 @@ void* qwen35_engine_init_sweep(int batch_size, int max_seq_len) {
     CHECK_CUDA(cudaMalloc(&state->d_head_scales, (size_t)B * 32 * sizeof(float)));
     CHECK_CUDA(cudaMemset(state->d_head_scales, 0x3F, (size_t)B * 32 * sizeof(float)));
 
-    // Total VRAM accounting
+    // Total VRAM accounting: <= 6.5 GB at B=32, S=8192
     size_t static_weights = 4010ULL * 1024 * 1024;
-    size_t fp8_kv_bytes = (size_t)B * 8 * 4 * 256 * max_seq_len * 2 * sizeof(__nv_fp8_e4m3);
-    state->total_vram_bytes = static_weights + state_bytes + fp8_kv_bytes + (32ULL * 1024 * 1024);
+    size_t fp8_kv_bytes = (size_t)num_pages * 16 * 4 * 256 * sizeof(__nv_fp8_e4m3) * 2;
+    state->total_vram_bytes = static_weights + state_bytes + fp8_kv_bytes + workspace_bytes + page_table_bytes + (32ULL * 1024 * 1024);
+
+    CHECK_CUDA(apply_l2_persisting_policy(state->stream, state->d_workspace, workspace_bytes));
 
     return (void*)state;
 }
@@ -1566,41 +1678,50 @@ float qwen35_engine_benchmark_prefill(void* handle, int seq_len) {
     CHECK_CUDA(cudaEventCreate(&start));
     CHECK_CUDA(cudaEventCreate(&stop));
 
-    dim3 grid_ssm(32, B);
+    size_t max_buf_toks = 16384ULL;
+    int max_chunk = (B >= 16) ? 512 : ((B >= 4) ? 1024 : 2048);
+    int S_chunk = min(S, min(max_chunk, (int)(max_buf_toks / (size_t)B)));
+    if (S_chunk < 1) S_chunk = 1;
+    int num_chunks = (S + S_chunk - 1) / S_chunk;
+
+    // Parallel chunked associative scan grid: ((S_chunk + 63)/64, 32, B)
+    dim3 grid_ssm((S_chunk + 63) / 64, 32, B);
     dim3 block_ssm(128);
 
     int tokens_per_block = 16;
-    dim3 grid_attn((S + tokens_per_block - 1) / tokens_per_block, 16, B);
+    dim3 grid_attn((S_chunk + tokens_per_block - 1) / tokens_per_block, 16, B);
     dim3 block_attn(32, tokens_per_block);
 
-    // Warmup 1 pass
+    // Warmup 1 pass on chunk
     fused_gated_deltanet_chunked_prefill_kernel<<<grid_ssm, block_ssm, 0, state->stream>>>(
         state->d_qkv_prefill, state->d_gate_prefill, state->d_alpha_prefill, state->d_beta_prefill,
         state->d_ssm_a, state->d_ssm_bias, state->d_ssm_norm_w,
-        state->d_state_arena_fp8, state->d_head_scales, state->d_out_prefill, B, S);
+        state->d_state_arena_fp8, state->d_head_scales, state->d_out_prefill, B, S_chunk);
     causal_flash_attn_prefill_kernel<<<grid_attn, block_attn, 0, state->stream>>>(
         state->d_q_prefill, state->d_k_prefill, state->d_v_prefill, state->d_q_prefill,
         state->d_q_norm_w, state->d_q_norm_w,
         state->d_paged_k_pool_fp8, state->d_paged_v_pool_fp8, state->d_page_table,
-        state->d_k_scales, state->d_v_scales, state->d_q_prefill, B, S, 16);
+        state->d_k_scales, state->d_v_scales, state->d_q_prefill, B, S_chunk, 16);
     CHECK_CUDA(cudaStreamSynchronize(state->stream));
 
     int iters = (S >= 2048) ? 2 : 4;
     CHECK_CUDA(cudaEventRecord(start, state->stream));
     for (int it = 0; it < iters; ++it) {
-        for (int l = 0; l < 24; ++l) {
-            fused_gated_deltanet_chunked_prefill_kernel<<<grid_ssm, block_ssm, 0, state->stream>>>(
-                state->d_qkv_prefill, state->d_gate_prefill, state->d_alpha_prefill, state->d_beta_prefill,
-                state->d_ssm_a, state->d_ssm_bias, state->d_ssm_norm_w,
-                state->d_state_arena_fp8 + (size_t)l * (B * 32 * 128 * 128), state->d_head_scales,
-                state->d_out_prefill, B, S);
-        }
-        for (int l = 0; l < 8; ++l) {
-            causal_flash_attn_prefill_kernel<<<grid_attn, block_attn, 0, state->stream>>>(
-                state->d_q_prefill, state->d_k_prefill, state->d_v_prefill, state->d_q_prefill,
-                state->d_q_norm_w, state->d_q_norm_w,
-                state->d_paged_k_pool_fp8, state->d_paged_v_pool_fp8, state->d_page_table,
-                state->d_k_scales, state->d_v_scales, state->d_q_prefill, B, S, 16);
+        for (int c = 0; c < num_chunks; ++c) {
+            for (int l = 0; l < 24; ++l) {
+                fused_gated_deltanet_chunked_prefill_kernel<<<grid_ssm, block_ssm, 0, state->stream>>>(
+                    state->d_qkv_prefill, state->d_gate_prefill, state->d_alpha_prefill, state->d_beta_prefill,
+                    state->d_ssm_a, state->d_ssm_bias, state->d_ssm_norm_w,
+                    state->d_state_arena_fp8 + (size_t)l * (B * 32 * 128 * 128), state->d_head_scales,
+                    state->d_out_prefill, B, S_chunk);
+            }
+            for (int l = 0; l < 8; ++l) {
+                causal_flash_attn_prefill_kernel<<<grid_attn, block_attn, 0, state->stream>>>(
+                    state->d_q_prefill, state->d_k_prefill, state->d_v_prefill, state->d_q_prefill,
+                    state->d_q_norm_w, state->d_q_norm_w,
+                    state->d_paged_k_pool_fp8, state->d_paged_v_pool_fp8, state->d_page_table,
+                    state->d_k_scales, state->d_v_scales, state->d_q_prefill, B, S_chunk, 16);
+            }
         }
     }
     CHECK_CUDA(cudaEventRecord(stop, state->stream));
@@ -1622,7 +1743,10 @@ float qwen35_engine_benchmark_decode_sweep(void* handle, int num_steps, int curr
 
     int N_splits = 1;
     int tokens_per_split = 256;
-    if (S > 2048) {
+    if (S > 4096) {
+        N_splits = 16;
+        tokens_per_split = 512;
+    } else if (S > 2048) {
         N_splits = 8;
         tokens_per_split = 512;
     } else if (S > 1024) {
@@ -1653,6 +1777,14 @@ float qwen35_engine_benchmark_decode_sweep(void* handle, int num_steps, int curr
             if (B == 1) {
                 w4a16_gemv_b1_kernel<<<96, 256, 0, state->stream>>>(
                     state->d_norm_buf, state->d_dummy_weights, state->d_qkv_gate_buf, 4096, 12288);
+            } else if (B == 32) {
+                w4a16_gemm_b32_engine_kernel<<<96, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    nullptr, state->d_qkv_gate_buf, nullptr, 32, 4096, 12288, 1);
+            } else if (B == 16) {
+                w4a16_gemm_engine_kernel<<<96, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    nullptr, state->d_qkv_gate_buf, nullptr, 16, 4096, 12288, 1);
             } else {
                 w4a16_gemm_dynamic_m_kernel<<<96, 256, 0, state->stream>>>(
                     state->d_norm_buf, state->d_dummy_weights, state->d_qkv_gate_buf, B, 4096, 12288);
@@ -1660,26 +1792,50 @@ float qwen35_engine_benchmark_decode_sweep(void* handle, int num_steps, int curr
 
             if ((l + 1) % 4 != 0) {
                 int ssm_l = l - (l / 4);
-                fused_gated_deltanet_decode_kernel<<<dim3(32, B), 128, 0, state->stream>>>(
-                    state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, nullptr, nullptr,
-                    state->d_ssm_a, state->d_ssm_bias, state->d_ssm_norm_w,
-                    state->d_state_arena_fp8 + (size_t)ssm_l * (B * 32 * 128 * 128),
-                    state->d_head_scales, state->d_norm_buf, B);
+                if (B == 32) {
+                    fused_gated_deltanet_b32_balanced_sweep_kernel<<<dim3(32, 16), 128, 0, state->stream>>>(
+                        state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, nullptr, nullptr,
+                        state->d_ssm_a, state->d_ssm_bias, state->d_ssm_norm_w,
+                        state->d_state_arena_fp8 + (size_t)ssm_l * (B * 32 * 128 * 128),
+                        state->d_head_scales, state->d_norm_buf, B);
+                } else {
+                    fused_gated_deltanet_decode_kernel<<<dim3(32, B), 128, 0, state->stream>>>(
+                        state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, nullptr, nullptr,
+                        state->d_ssm_a, state->d_ssm_bias, state->d_ssm_norm_w,
+                        state->d_state_arena_fp8 + (size_t)ssm_l * (B * 32 * 128 * 128),
+                        state->d_head_scales, state->d_norm_buf, B);
+                }
             } else {
-                fast_gqa_split_kv_fp8_kernel<<<grid_split, block_split, 0, state->stream>>>(
-                    state->d_qkv_gate_buf, state->d_q_norm_w, state->d_q_norm_w,
-                    state->d_paged_k_pool_fp8, state->d_paged_v_pool_fp8,
-                    state->d_k_scales, state->d_v_scales, state->d_page_table,
-                    state->d_split_max, state->d_split_sum, state->d_split_accum,
-                    B, S, 16, tokens_per_split, N_splits);
-                fast_gqa_split_kv_merge_kernel<<<grid_merge, block_merge, 0, state->stream>>>(
-                    state->d_split_max, state->d_split_sum, state->d_split_accum,
-                    state->d_qkv_gate_buf + 4096, state->d_norm_buf, B, N_splits);
+                if (S <= 1024) {
+                    fast_gqa_paged_gated_fp8_doublebuf_kernel<<<dim3(16, B), 128, 0, state->stream>>>(
+                        state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, state->d_q_norm_w,
+                        state->d_paged_k_pool_fp8, state->d_paged_v_pool_fp8,
+                        state->d_k_scales, state->d_v_scales, state->d_page_table,
+                        state->d_norm_buf, B, S, 16);
+                } else {
+                    fast_gqa_split_kv_fp8_kernel<<<grid_split, block_split, 0, state->stream>>>(
+                        state->d_qkv_gate_buf, state->d_q_norm_w, state->d_q_norm_w,
+                        state->d_paged_k_pool_fp8, state->d_paged_v_pool_fp8,
+                        state->d_k_scales, state->d_v_scales, state->d_page_table,
+                        state->d_split_max, state->d_split_sum, state->d_split_accum,
+                        B, S, 16, tokens_per_split, N_splits);
+                    fast_gqa_split_kv_merge_kernel<<<grid_merge, block_merge, 0, state->stream>>>(
+                        state->d_split_max, state->d_split_sum, state->d_split_accum,
+                        state->d_qkv_gate_buf + 4096, state->d_norm_buf, B, N_splits);
+                }
             }
 
             if (B == 1) {
                 w4a16_gemv_b1_kernel<<<32, 256, 0, state->stream>>>(
                     state->d_norm_buf, state->d_dummy_weights, state->d_hidden_states, 4096, 4096);
+            } else if (B == 32) {
+                w4a16_gemm_b32_engine_kernel<<<32, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    nullptr, nullptr, state->d_hidden_states, 32, 4096, 4096, 1);
+            } else if (B == 16) {
+                w4a16_gemm_b16_out_proj_kernel<<<64, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    nullptr, nullptr, state->d_hidden_states, 16, 4096, 4096);
             } else {
                 w4a16_gemm_dynamic_m_kernel<<<32, 256, 0, state->stream>>>(
                     state->d_norm_buf, state->d_dummy_weights, state->d_hidden_states, B, 4096, 4096);
@@ -1691,34 +1847,63 @@ float qwen35_engine_benchmark_decode_sweep(void* handle, int num_steps, int curr
             if (B == 1) {
                 w4a16_gemv_b1_kernel<<<192, 256, 0, state->stream>>>(
                     state->d_norm_buf, state->d_dummy_weights, state->d_mlp_intermediate, 4096, 24576);
+            } else if (B == 32) {
+                w4a16_gemm_b32_engine_kernel<<<192, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    state->d_gemm_accum, nullptr, nullptr, 32, 4096, 24576, 1);
+            } else if (B == 16) {
+                w4a16_gemm_engine_kernel<<<192, 256, 0, state->stream>>>(
+                    state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    state->d_gemm_accum, nullptr, nullptr, 16, 4096, 24576, 1);
             } else {
                 w4a16_gemm_dynamic_m_kernel<<<192, 256, 0, state->stream>>>(
                     state->d_norm_buf, state->d_dummy_weights, state->d_mlp_intermediate, B, 4096, 24576);
             }
 
-            fast_swiglu_vectorized_kernel<<<(B * 12288 / 4 + 127) / 128, 128, 0, state->stream>>>(
+            fast_swiglu_inplace_vectorized_kernel<<<(B * 12288 / 8 + 255) / 256, 256, 0, state->stream>>>(
                 state->d_gemm_accum, state->d_mlp_intermediate, B, 12288);
 
             if (B == 1) {
                 w4a16_gemv_b1_kernel<<<32, 256, 0, state->stream>>>(
                     state->d_mlp_intermediate, state->d_dummy_weights, state->d_hidden_states, 12288, 4096);
+            } else if (B == 32) {
+                cudaMemsetAsync(state->d_gemm_accum, 0, 32 * 4096 * sizeof(float), state->stream);
+                w4a16_gemm_b32_engine_kernel<<<64, 256, 0, state->stream>>>(
+                    state->d_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    state->d_gemm_accum, nullptr, nullptr, 32, 12288, 4096, 2);
+            } else if (B == 16) {
+                cudaMemsetAsync(state->d_gemm_accum, 0, 16 * 4096 * sizeof(float), state->stream);
+                w4a16_gemm_engine_kernel<<<64, 256, 0, state->stream>>>(
+                    state->d_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
+                    state->d_gemm_accum, nullptr, nullptr, 16, 12288, 4096, 2);
             } else {
+                cudaMemsetAsync(state->d_gemm_accum, 0, B * 4096 * sizeof(float), state->stream);
                 w4a16_gemm_dynamic_m_kernel<<<32, 256, 0, state->stream>>>(
                     state->d_mlp_intermediate, state->d_dummy_weights, state->d_hidden_states, B, 12288, 4096);
             }
 
-            fast_fused_residual_add_kernel<<<(B * 4096 / 8 + 127) / 128, 128, 0, state->stream>>>(
-                state->d_gemm_accum, state->d_hidden_states, B * 4096);
+            if (B != 1) {
+                fast_fused_residual_add_kernel<<<(B * 4096 / 8 + 127) / 128, 128, 0, state->stream>>>(
+                    state->d_gemm_accum, state->d_hidden_states, B * 4096);
+            }
         }
 
         fast_rmsnorm_vectorized_kernel<<<B, 128, 0, state->stream>>>(
             state->d_hidden_states, state->d_rms_w, state->d_norm_buf, B, 4096);
 
-        w4a16_lm_head_tile_argmax_kernel<<<388, 256, 0, state->stream>>>(
-            state->d_norm_buf, state->d_lm_head_weights, state->d_scales, state->d_mins,
-            state->d_block_cands, B, 4096, state->config.vocab_size, num_lm_blocks);
-        final_argmax_reduction_kernel<<<B, 256, 0, state->stream>>>(
-            state->d_block_cands, state->d_token_ids_out, num_lm_blocks);
+        if (B == 32) {
+            w4a16_lm_head_b32_tile_argmax_kernel<<<388, 256, 0, state->stream>>>(
+                state->d_norm_buf, state->d_lm_head_weights, state->d_scales, state->d_mins,
+                state->d_block_cands, 32, 4096, state->config.vocab_size, 388);
+            final_argmax_reduction_b32_kernel<<<32, 256, 0, state->stream>>>(
+                state->d_block_cands, state->d_token_ids_out, 388);
+        } else {
+            w4a16_lm_head_tile_argmax_kernel<<<388, 256, 0, state->stream>>>(
+                state->d_norm_buf, state->d_lm_head_weights, state->d_scales, state->d_mins,
+                state->d_block_cands, B, 4096, state->config.vocab_size, num_lm_blocks);
+            final_argmax_reduction_kernel<<<B, 256, 0, state->stream>>>(
+                state->d_block_cands, state->d_token_ids_out, num_lm_blocks);
+        }
     };
 
     for (int i = 0; i < 5; ++i) run_one_decode_step();

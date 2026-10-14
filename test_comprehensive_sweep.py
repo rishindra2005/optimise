@@ -3,7 +3,7 @@
 Comprehensive Benchmarking Harness for Bare-Metal Qwen3.5-9B CUDA Graph Engine
 Sweeps:
   - Batch Sizes: B in [1, 2, 4, 8, 16, 32]
-  - Context Windows: S in [128, 512, 1024, 2048, 4096]
+  - Context Windows: S in [128, 512, 1024, 2048, 4096, 8192]
 Measures:
   - Time-To-First-Token (TTFT / Prefill Latency in ms)
   - Prefill Generation Throughput (tokens/second)
@@ -28,7 +28,7 @@ def run_comprehensive_sweep():
 
     print("=" * 100)
     print("QWEN3.5-9B COMPREHENSIVE HARDWARE BENCHMARK SWEEP (AD106 / sm_89)")
-    print("Matrix: Batch B in [1, 2, 4, 8, 16, 32] x Context Length S in [128, 512, 1024, 2048, 4096]")
+    print("Matrix: Batch B in [1, 2, 4, 8, 16, 32] x Context Length S in [128, 512, 1024, 2048, 4096, 8192] (36 Points)")
     print("=" * 100)
 
     lib = ctypes.CDLL(so_path)
@@ -50,17 +50,18 @@ def run_comprehensive_sweep():
     lib.qwen35_engine_get_vram_bytes.restype = ctypes.c_size_t
 
     batch_sizes = [1, 2, 4, 8, 16, 32]
-    context_lengths = [128, 512, 1024, 2048, 4096]
+    context_lengths = [128, 512, 1024, 2048, 4096, 8192]
 
     results = []
 
     print(f"\n{'Batch':>6} | {'Context':>8} | {'VRAM (MB)':>10} | {'TTFT (ms)':>10} | {'Prefill tok/s':>14} | {'Decode (ms)':>12} | {'tok/s/user':>11} | {'Total Decode tok/s':>19}")
     print("-" * 105)
 
+    max_ctx = max(context_lengths)
     for B in batch_sizes:
-        # Initialize engine for max context length 4096 for this batch size
+        # Initialize engine for max context length (e.g. 8192) for this batch size
         try:
-            handle = lib.qwen35_engine_init_sweep(B, 4096)
+            handle = lib.qwen35_engine_init_sweep(B, max_ctx)
         except Exception as e:
             print(f"Failed to initialize engine for B={B}: {e}")
             continue
