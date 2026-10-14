@@ -29,10 +29,10 @@
 //      ~3.75 MB, comfortably below the 22.0 MB persisting L2 window.
 //      This guarantees 100% L2 cache hit rates with ZERO GDDR6 writebacks!
 //
-// 3. Dynamic Long-Context Paged KV Table (S=8192 & 8096):
+// 3. Dynamic Long-Context Paged KV Table (S=8192 with P=64 Super-Pages):
 //    - Eliminates the legacy fixed 256-page overflow bug.
-//    - Dynamically computes num_pages = (B * max_seq_len + 15) / 16 (16,384 pages at B=32, S=8192).
-//    - Dynamically sizes d_page_table to (size_t)B * ((max_seq_len + 15) / 16) * sizeof(int).
+//    - Dynamically computes num_pages = (B * max_seq_len + 63) / 64 (4,096 pages at B=32, S=8192).
+//    - Dynamically sizes d_page_table to (size_t)B * ((max_seq_len + 63) / 64) * sizeof(int).
 //    - Full VRAM footprint is constrained to <= 6.5 GB at B=32, S=8192,
 //      maintaining a > 1.5 GB safety buffer on 8 GB laptop GPUs with 0 CPU offload.
 // =============================================================================
@@ -88,7 +88,8 @@ struct ArgmaxCandidate {
 #define QWEN35_GEMM_ACCUM_MAX_DIM        24576                   // Split-K FP32 accumulation
 #define QWEN35_VOCAB_SIZE                248320
 #define QWEN35_NUM_LM_BLOCKS             1940                    // (248320 + 127) / 128
-#define QWEN35_PAGE_SIZE                 16                      // Tokens per paged KV block
+#define QWEN35_PAGE_SIZE                 64                      // Tokens per paged KV block (P=64 Super-Pages)
+#define KV_PAGE_SIZE                     64                      // Contract A KV Super-Page Size
 #define QWEN35_MAX_SEQ_LEN_LIMIT         8192                    // Full context limit (up to 8192 tokens)
 #define QWEN35_ALIGNMENT_BYTES           256                     // 256-byte cache line alignment
 
@@ -105,8 +106,8 @@ struct Qwen35AliasedWorkspace {
     // Dynamic runtime dimensions
     int batch_size;
     int max_seq_len;
-    int max_pages_per_seq;              // (max_seq_len + 15) / 16
-    int num_pages;                      // (B * max_seq_len + 15) / 16
+    int max_pages_per_seq;              // (max_seq_len + QWEN35_PAGE_SIZE - 1) / QWEN35_PAGE_SIZE (128 for S=8192)
+    int num_pages;                      // (B * max_seq_len + QWEN35_PAGE_SIZE - 1) / QWEN35_PAGE_SIZE
 
     // Base Persisting L2 Activation Arena
     void* d_workspace;                  // 22.0 MB contiguous pinned L2 arena
@@ -227,8 +228,8 @@ inline cudaError_t init_l2_aliased_workspace(Qwen35AliasedWorkspace* ws, int B, 
     // Eliminates the 256-page overflow bug by dynamically computing pages
     ws->max_pages_per_seq = (max_seq_len + QWEN35_PAGE_SIZE - 1) / QWEN35_PAGE_SIZE;
     ws->num_pages = (B * max_seq_len + QWEN35_PAGE_SIZE - 1) / QWEN35_PAGE_SIZE;
-    if (ws->num_pages < 2048) {
-        ws->num_pages = 2048; // Minimum pool floor
+    if (ws->num_pages < 512) {
+        ws->num_pages = 512; // Minimum pool floor (512 * 64 = 32,768 tokens)
     }
 
     ws->page_table_bytes = (size_t)B * ws->max_pages_per_seq * sizeof(int);

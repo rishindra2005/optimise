@@ -32,12 +32,34 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
     return val;
 }
 
+#ifndef MMA_M16N8K16_BF16_DEFINED
+#define MMA_M16N8K16_BF16_DEFINED
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float (&c)[4],
+    const uint32_t (&a)[4],
+    const uint32_t (&b)[2])
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13};\n"
+        : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3])
+    );
+}
+#endif
+
 // =============================================================================
 // 1. CHUNKED ASSOCIATIVE PARALLEL SCAN FOR 24 GATED-DELTANET SSM LAYERS (PREFILL)
 // Chunk size C = 64 tokens. Head dim = 128.
-// Grid: (H=32, B). Block: 128 threads (each thread handles col = threadIdx.x).
+// 4 warps (128 threads) execute m16n8k16 Tensor Core matrix multiplications:
+//   M = tril(Q_c K_c^T), O_c = M V_c + Q_c S_{c-1}, S_c = alpha * S_{c-1} + K_c^T V_c
 // =============================================================================
-__global__ void fused_gated_deltanet_chunked_prefill_kernel(
+__global__ void __launch_bounds__(128, 2) fused_gated_deltanet_chunked_prefill_kernel(
     const __nv_bfloat16* __restrict__ qkv_in,      // [B, S, 8192] (Q: 2048, K: 2048, V: 4096)
     const __nv_bfloat16* __restrict__ gate_z,      // [B, S, 4096]
     const __nv_bfloat16* __restrict__ alpha_raw,   // [B, S, 32]
@@ -50,101 +72,372 @@ __global__ void fused_gated_deltanet_chunked_prefill_kernel(
     __nv_bfloat16* __restrict__ out_buf,           // [B, S, 4096]
     int B, int seq_len)
 {
-    int head_idx = blockIdx.x;   // 0..31
-    int batch_idx = blockIdx.y;  // 0..B-1
-    int col = threadIdx.x;       // 0..127 (column of state matrix)
+    int chunk_idx = -1;
+    int head_idx = 0;
+    int batch_idx = 0;
+    int tid = threadIdx.x;       // 0..127
+    int warp_id = tid / 32;     // 0..3
+    int lane_id = tid % 32;     // 0..31
 
-    int k_head_idx = head_idx / 2; // 16 K/Q heads (GQA 2:1 for DeltaNet)
+    if (gridDim.z > 1) {
+        chunk_idx = blockIdx.x;
+        head_idx = blockIdx.y;
+        batch_idx = blockIdx.z;
+    } else {
+        head_idx = blockIdx.x;
+        batch_idx = blockIdx.y;
+    }
 
-    __shared__ __nv_bfloat16 s_k[64][128]; // 16 KB smem
-    __shared__ __nv_bfloat16 s_q[64][128]; // 16 KB smem
+    int k_head_idx = head_idx / 2;
+
+    // Shared Memory staging: total <= 46.5 KB (PTXAS static limit: 48 KB)
+    __shared__ __align__(128) __nv_bfloat16 s_buf1[128][72]; // 18,432 bytes
+    __shared__ __align__(128) __nv_bfloat16 s_buf2[128][72]; // 18,432 bytes
+    __shared__ __align__(128) __nv_bfloat16 sM[64][72];      // 9,216 bytes
     __shared__ float s_alpha[64];
     __shared__ float s_beta[64];
-    __shared__ float s_reduce[128];
+    __shared__ float s_S_row[128];
 
-    float a_param = ssm_a[head_idx];
-    float dt_bias = ssm_dt_bias[head_idx];
-    float norm_w = ssm_norm_weight[col];
+    // Aliased views
+    __nv_bfloat16 (*sQ)[136] = reinterpret_cast<__nv_bfloat16 (*)[136]>(&s_buf1[0][0]);
+    __nv_bfloat16 (*sK)[136] = reinterpret_cast<__nv_bfloat16 (*)[136]>(&s_buf2[0][0]);
+    __nv_bfloat16 (*sVt)[72] = reinterpret_cast<__nv_bfloat16 (*)[72]>(&s_buf1[0][0]); // [128][72]
+    __nv_bfloat16 (*sKt)[72] = reinterpret_cast<__nv_bfloat16 (*)[72]>(&s_buf2[0][0]); // [128][72]
 
-    int state_base = ((batch_idx * 32 + head_idx) * 128) * 128 + col;
-    float scale = head_scales[batch_idx * 32 + head_idx];
+    float a_param = ssm_a ? ssm_a[head_idx] : -1.0f;
+    float dt_bias = ssm_dt_bias ? ssm_dt_bias[head_idx] : 0.0f;
+
+    int state_base = ((batch_idx * 32 + head_idx) * 128) * 128;
+    float scale = head_scales ? head_scales[batch_idx * 32 + head_idx] : 1.0f;
     if (scale < 1e-4f) scale = 1.0f;
     float inv_scale = 1.0f / scale;
 
     int num_chunks = (seq_len + 63) / 64;
+    int chunk_start_idx = (chunk_idx >= 0) ? chunk_idx : 0;
+    int chunk_end_idx   = (chunk_idx >= 0) ? (chunk_idx + 1) : num_chunks;
 
-    for (int chunk = 0; chunk < num_chunks; ++chunk) {
+    for (int chunk = chunk_start_idx; chunk < chunk_end_idx; ++chunk) {
         int chunk_start = chunk * 64;
         int chunk_tokens = (chunk_start + 64 <= seq_len) ? 64 : (seq_len - chunk_start);
 
-        // Cooperative load of chunk Q, K, and alpha/beta parameters
+        // 1. Cooperative Load: sQ[64][128], sK[64][128], and alpha, beta
         for (int t = 0; t < 64; ++t) {
             if (t < chunk_tokens) {
                 int tok_idx = chunk_start + t;
-                int q_off = (batch_idx * seq_len + tok_idx) * 8192 + k_head_idx * 128 + col;
-                int k_off = (batch_idx * seq_len + tok_idx) * 8192 + 2048 + k_head_idx * 128 + col;
-                s_q[t][col] = qkv_in[q_off];
-                s_k[t][col] = qkv_in[k_off];
+                int q_off = (batch_idx * seq_len + tok_idx) * 8192 + k_head_idx * 128 + tid;
+                int k_off = (batch_idx * seq_len + tok_idx) * 8192 + 2048 + k_head_idx * 128 + tid;
+                sQ[t][tid] = qkv_in[q_off];
+                sK[t][tid] = qkv_in[k_off];
 
-                if (col == 0) {
-                    float a_r = __bfloat162float(alpha_raw[(batch_idx * seq_len + tok_idx) * 32 + head_idx]);
-                    float b_r = __bfloat162float(beta_raw[(batch_idx * seq_len + tok_idx) * 32 + head_idx]);
+                if (tid == 0) {
+                    float a_r = alpha_raw ? __bfloat162float(alpha_raw[(batch_idx * seq_len + tok_idx) * 32 + head_idx]) : 0.5f;
+                    float b_r = beta_raw ? __bfloat162float(beta_raw[(batch_idx * seq_len + tok_idx) * 32 + head_idx]) : 0.5f;
                     float dt = log1pf(expf(a_r + dt_bias));
                     s_alpha[t] = expf(a_param * dt);
                     s_beta[t] = 1.0f / (1.0f + expf(-b_r));
+                }
+            } else {
+                sQ[t][tid] = __float2bfloat16(0.0f);
+                sK[t][tid] = __float2bfloat16(0.0f);
+                if (tid == 0) {
+                    s_alpha[t] = 1.0f;
+                    s_beta[t] = 0.0f;
                 }
             }
         }
         __syncthreads();
 
-        // Process tokens within chunk sequentially through associative state
-        for (int t = 0; t < chunk_tokens; ++t) {
-            int tok_idx = chunk_start + t;
-            int v_off = (batch_idx * seq_len + tok_idx) * 8192 + 4096 + head_idx * 128 + col;
-            float v_val = __bfloat162float(qkv_in[v_off]);
-            float alpha = s_alpha[t];
-            float beta = s_beta[t];
+        // 2. Intra-Chunk Attention: M = tril(Q_c K_c^T) via m16n8k16
+        int m_base = warp_id * 16;
+        int max_n_tile = min(7, 2 * warp_id + 1);
 
-            // 1. Memory retrieval: v_hat = S^T * k
-            float v_hat = 0.0f;
-            #pragma unroll 4
-            for (int r = 0; r < 128; ++r) {
-                float s = float(state_arena_fp8[state_base + r * 128]) * scale;
-                v_hat += s * __bfloat162float(s_k[t][r]);
+        float c_M[8][4];
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            c_M[n][0] = 0.0f; c_M[n][1] = 0.0f; c_M[n][2] = 0.0f; c_M[n][3] = 0.0f;
+        }
+
+        #pragma unroll
+        for (int k_tile = 0; k_tile < 8; ++k_tile) {
+            int k_base = k_tile * 16;
+
+            int a_r0 = m_base + (lane_id / 4);
+            int a_r1 = a_r0 + 8;
+            int a_c0 = k_base + 2 * (lane_id % 4);
+            int a_c1 = a_c0 + 8;
+
+            uint32_t a_frag[4];
+            a_frag[0] = *reinterpret_cast<const uint32_t*>(&sQ[a_r0][a_c0]);
+            a_frag[1] = *reinterpret_cast<const uint32_t*>(&sQ[a_r1][a_c0]);
+            a_frag[2] = *reinterpret_cast<const uint32_t*>(&sQ[a_r0][a_c1]);
+            a_frag[3] = *reinterpret_cast<const uint32_t*>(&sQ[a_r1][a_c1]);
+
+            #pragma unroll
+            for (int n_tile = 0; n_tile < 8; ++n_tile) {
+                if (n_tile <= max_n_tile) {
+                    int n_base = n_tile * 8;
+                    int b_row_in_k = n_base + (lane_id / 4);
+                    int b_c0 = k_base + 2 * (lane_id % 4);
+                    int b_c1 = b_c0 + 8;
+
+                    uint32_t b_frag[2];
+                    b_frag[0] = *reinterpret_cast<const uint32_t*>(&sK[b_row_in_k][b_c0]);
+                    b_frag[1] = *reinterpret_cast<const uint32_t*>(&sK[b_row_in_k][b_c1]);
+
+                    mma_m16n8k16_bf16(c_M[n_tile], a_frag, b_frag);
+                }
+            }
+        }
+
+        // Store causal tril(M) into sM[64][72]
+        #pragma unroll
+        for (int n_tile = 0; n_tile < 8; ++n_tile) {
+            int n_base = n_tile * 8;
+            int r_lo = m_base + (lane_id / 4);
+            int r_hi = r_lo + 8;
+            int c0 = n_base + 2 * (lane_id % 4);
+            int c1 = c0 + 1;
+
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            if (n_tile <= max_n_tile) {
+                v0 = (r_lo >= c0 && r_lo < chunk_tokens && c0 < chunk_tokens) ? c_M[n_tile][0] : 0.0f;
+                v1 = (r_lo >= c1 && r_lo < chunk_tokens && c1 < chunk_tokens) ? c_M[n_tile][1] : 0.0f;
+                v2 = (r_hi >= c0 && r_hi < chunk_tokens && c0 < chunk_tokens) ? c_M[n_tile][2] : 0.0f;
+                v3 = (r_hi >= c1 && r_hi < chunk_tokens && c1 < chunk_tokens) ? c_M[n_tile][3] : 0.0f;
             }
 
-            // 2. Innovation error
-            float err = v_val - alpha * v_hat;
+            sM[r_lo][c0] = __float2bfloat16(v0);
+            sM[r_lo][c1] = __float2bfloat16(v1);
+            sM[r_hi][c0] = __float2bfloat16(v2);
+            sM[r_hi][c1] = __float2bfloat16(v3);
+        }
 
-            // 3. In-place state update & Query projection
-            float o_val = 0.0f;
-            #pragma unroll 4
-            for (int r = 0; r < 128; ++r) {
-                float s = float(state_arena_fp8[state_base + r * 128]) * scale;
-                s = alpha * s + beta * __bfloat162float(s_k[t][r]) * err;
-                state_arena_fp8[state_base + r * 128] = __nv_fp8_e4m3(s * inv_scale);
-                o_val += s * __bfloat162float(s_q[t][r]);
-            }
+        // 3. Compute Q_c S_{c-1} while Q_c is still in sQ:
+        float c_out[16][4];
+        #pragma unroll
+        for (int n = 0; n < 16; ++n) {
+            c_out[n][0] = 0.0f; c_out[n][1] = 0.0f; c_out[n][2] = 0.0f; c_out[n][3] = 0.0f;
+        }
 
-            // 4. Per-Head RMSNorm + SiLU(gate_z)
-            s_reduce[col] = o_val * o_val;
-            __syncthreads();
+        // Read S_{c-1} from state_arena_fp8 if chunk > 0
+        if (chunk > 0) {
+            int r_lo = m_base + (lane_id / 4);
+            int r_hi = r_lo + 8;
 
-            for (int s = 64; s > 0; s >>= 1) {
-                if (col < s) s_reduce[col] += s_reduce[col + s];
+            for (int k = 0; k < 128; ++k) {
+                s_S_row[tid] = float(state_arena_fp8[state_base + k * 128 + tid]) * scale;
+                __syncthreads();
+
+                float q0 = __bfloat162float(sQ[r_lo][k]);
+                float q1 = __bfloat162float(sQ[r_hi][k]);
+
+                #pragma unroll
+                for (int n_tile = 0; n_tile < 16; ++n_tile) {
+                    int c0 = n_tile * 8 + 2 * (lane_id % 4);
+                    int c1 = c0 + 1;
+
+                    c_out[n_tile][0] += q0 * s_S_row[c0];
+                    c_out[n_tile][1] += q0 * s_S_row[c1];
+                    c_out[n_tile][2] += q1 * s_S_row[c0];
+                    c_out[n_tile][3] += q1 * s_S_row[c1];
+                }
                 __syncthreads();
             }
-
-            float rrms = rsqrtf(s_reduce[0] / 128.0f + 1e-6f);
-            int z_off = (batch_idx * seq_len + tok_idx) * 4096 + head_idx * 128 + col;
-            float z_val = __bfloat162float(gate_z[z_off]);
-            float o_norm = o_val * rrms * norm_w;
-            float final_val = o_norm * silu(z_val);
-
-            int out_off = (batch_idx * seq_len + tok_idx) * 4096 + head_idx * 128 + col;
-            out_buf[out_off] = __float2bfloat16(final_val);
-            __syncthreads();
         }
+        __syncthreads();
+
+        // 4. Cooperative Load V_c transposed into sVt[128][72] and scale by beta
+        // Also transpose sK into sKt[128][72]
+        for (int t = 0; t < 64; ++t) {
+            if (t < chunk_tokens) {
+                int tok_idx = chunk_start + t;
+                int v_off = (batch_idx * seq_len + tok_idx) * 8192 + 4096 + head_idx * 128 + tid;
+                float v_val = __bfloat162float(qkv_in[v_off]);
+                float b_val = s_beta[t];
+                sVt[tid][t] = __float2bfloat16(v_val * b_val);
+            } else {
+                sVt[tid][t] = __float2bfloat16(0.0f);
+            }
+            sKt[tid][t] = sK[t][tid];
+        }
+        __syncthreads();
+
+        // 5. Compute M V_c via m16n8k16 and accumulate into c_out
+        #pragma unroll
+        for (int k_tile = 0; k_tile < 4; ++k_tile) {
+            int k_base = k_tile * 16;
+
+            int a_r0 = m_base + (lane_id / 4);
+            int a_r1 = a_r0 + 8;
+            int a_c0 = k_base + 2 * (lane_id % 4);
+            int a_c1 = a_c0 + 8;
+
+            uint32_t a_frag[4];
+            a_frag[0] = *reinterpret_cast<const uint32_t*>(&sM[a_r0][a_c0]);
+            a_frag[1] = *reinterpret_cast<const uint32_t*>(&sM[a_r1][a_c0]);
+            a_frag[2] = *reinterpret_cast<const uint32_t*>(&sM[a_r0][a_c1]);
+            a_frag[3] = *reinterpret_cast<const uint32_t*>(&sM[a_r1][a_c1]);
+
+            #pragma unroll
+            for (int n_tile = 0; n_tile < 16; ++n_tile) {
+                int n_base = n_tile * 8;
+                int b_row_in_vt = n_base + (lane_id / 4);
+                int b_c0 = k_base + 2 * (lane_id % 4);
+                int b_c1 = b_c0 + 8;
+
+                uint32_t b_frag[2];
+                b_frag[0] = *reinterpret_cast<const uint32_t*>(&sVt[b_row_in_vt][b_c0]);
+                b_frag[1] = *reinterpret_cast<const uint32_t*>(&sVt[b_row_in_vt][b_c1]);
+
+                mma_m16n8k16_bf16(c_out[n_tile], a_frag, b_frag);
+            }
+        }
+
+        // 6. Epilogue for O_c: Warp-level in-register RMSNorm + SiLU(gate_z)
+        int r_lo = m_base + (lane_id / 4);
+        int r_hi = r_lo + 8;
+
+        float sum_sq_lo = 0.0f;
+        float sum_sq_hi = 0.0f;
+        #pragma unroll
+        for (int n_tile = 0; n_tile < 16; ++n_tile) {
+            sum_sq_lo += c_out[n_tile][0] * c_out[n_tile][0] + c_out[n_tile][1] * c_out[n_tile][1];
+            sum_sq_hi += c_out[n_tile][2] * c_out[n_tile][2] + c_out[n_tile][3] * c_out[n_tile][3];
+        }
+
+        #pragma unroll
+        for (int offset = 2; offset > 0; offset /= 2) {
+            sum_sq_lo += __shfl_xor_sync(0xffffffff, sum_sq_lo, offset);
+            sum_sq_hi += __shfl_xor_sync(0xffffffff, sum_sq_hi, offset);
+        }
+
+        float rrms_lo = rsqrtf(sum_sq_lo / 128.0f + 1e-6f);
+        float rrms_hi = rsqrtf(sum_sq_hi / 128.0f + 1e-6f);
+
+        #pragma unroll
+        for (int n_tile = 0; n_tile < 16; ++n_tile) {
+            int c0 = n_tile * 8 + 2 * (lane_id % 4);
+            int c1 = c0 + 1;
+
+            if (r_lo < chunk_tokens) {
+                int tok_idx = chunk_start + r_lo;
+                int z_off0 = (batch_idx * seq_len + tok_idx) * 4096 + head_idx * 128 + c0;
+                int z_off1 = (batch_idx * seq_len + tok_idx) * 4096 + head_idx * 128 + c1;
+
+                float z0 = gate_z ? __bfloat162float(gate_z[z_off0]) : 1.0f;
+                float z1 = gate_z ? __bfloat162float(gate_z[z_off1]) : 1.0f;
+
+                float nw0 = ssm_norm_weight ? ssm_norm_weight[c0] : 1.0f;
+                float nw1 = ssm_norm_weight ? ssm_norm_weight[c1] : 1.0f;
+
+                float o0 = (c_out[n_tile][0] * rrms_lo * nw0) * silu(z0);
+                float o1 = (c_out[n_tile][1] * rrms_lo * nw1) * silu(z1);
+
+                out_buf[z_off0] = __float2bfloat16(o0);
+                out_buf[z_off1] = __float2bfloat16(o1);
+            }
+
+            if (r_hi < chunk_tokens) {
+                int tok_idx = chunk_start + r_hi;
+                int z_off0 = (batch_idx * seq_len + tok_idx) * 4096 + head_idx * 128 + c0;
+                int z_off1 = (batch_idx * seq_len + tok_idx) * 4096 + head_idx * 128 + c1;
+
+                float z0 = gate_z ? __bfloat162float(gate_z[z_off0]) : 1.0f;
+                float z1 = gate_z ? __bfloat162float(gate_z[z_off1]) : 1.0f;
+
+                float nw0 = ssm_norm_weight ? ssm_norm_weight[c0] : 1.0f;
+                float nw1 = ssm_norm_weight ? ssm_norm_weight[c1] : 1.0f;
+
+                float o0 = (c_out[n_tile][2] * rrms_hi * nw0) * silu(z0);
+                float o1 = (c_out[n_tile][3] * rrms_hi * nw1) * silu(z1);
+
+                out_buf[z_off0] = __float2bfloat16(o0);
+                out_buf[z_off1] = __float2bfloat16(o1);
+            }
+        }
+
+        // 7. Update Inter-Chunk Recurrent State S_c in R^{128 x 128}:
+        // S_c = alpha_chunk * S_{c-1} + K_c^T V'_c
+        float alpha_chunk = 1.0f;
+        for (int t = 0; t < chunk_tokens; ++t) {
+            alpha_chunk *= s_alpha[t];
+        }
+
+        int s_m0 = warp_id * 32;
+        int s_m1 = s_m0 + 16;
+
+        #pragma unroll
+        for (int n_tile = 0; n_tile < 16; ++n_tile) {
+            int n_base = n_tile * 8;
+            int b_row_in_vt = n_base + (lane_id / 4);
+
+            float c_s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float c_s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+            #pragma unroll
+            for (int k_tile = 0; k_tile < 4; ++k_tile) {
+                int k_base = k_tile * 16;
+
+                int a0_r0 = s_m0 + (lane_id / 4);
+                int a0_r1 = a0_r0 + 8;
+                int a_c0 = k_base + 2 * (lane_id % 4);
+                int a_c1 = a_c0 + 8;
+
+                uint32_t a0_frag[4];
+                a0_frag[0] = *reinterpret_cast<const uint32_t*>(&sKt[a0_r0][a_c0]);
+                a0_frag[1] = *reinterpret_cast<const uint32_t*>(&sKt[a0_r1][a_c0]);
+                a0_frag[2] = *reinterpret_cast<const uint32_t*>(&sKt[a0_r0][a_c1]);
+                a0_frag[3] = *reinterpret_cast<const uint32_t*>(&sKt[a0_r1][a_c1]);
+
+                int a1_r0 = s_m1 + (lane_id / 4);
+                int a1_r1 = a1_r0 + 8;
+
+                uint32_t a1_frag[4];
+                a1_frag[0] = *reinterpret_cast<const uint32_t*>(&sKt[a1_r0][a_c0]);
+                a1_frag[1] = *reinterpret_cast<const uint32_t*>(&sKt[a1_r1][a_c0]);
+                a1_frag[2] = *reinterpret_cast<const uint32_t*>(&sKt[a1_r0][a_c1]);
+                a1_frag[3] = *reinterpret_cast<const uint32_t*>(&sKt[a1_r1][a_c1]);
+
+                int b_c0 = k_base + 2 * (lane_id % 4);
+                int b_c1 = b_c0 + 8;
+
+                uint32_t b_frag[2];
+                b_frag[0] = *reinterpret_cast<const uint32_t*>(&sVt[b_row_in_vt][b_c0]);
+                b_frag[1] = *reinterpret_cast<const uint32_t*>(&sVt[b_row_in_vt][b_c1]);
+
+                mma_m16n8k16_bf16(c_s0, a0_frag, b_frag);
+                mma_m16n8k16_bf16(c_s1, a1_frag, b_frag);
+            }
+
+            int r0_lo = s_m0 + (lane_id / 4);
+            int r0_hi = r0_lo + 8;
+            int r1_lo = s_m1 + (lane_id / 4);
+            int r1_hi = r1_lo + 8;
+
+            int col0 = n_base + 2 * (lane_id % 4);
+            int col1 = col0 + 1;
+
+            float old0_0 = (chunk > 0) ? float(state_arena_fp8[state_base + r0_lo * 128 + col0]) * scale : 0.0f;
+            float old0_1 = (chunk > 0) ? float(state_arena_fp8[state_base + r0_lo * 128 + col1]) * scale : 0.0f;
+            float old0_2 = (chunk > 0) ? float(state_arena_fp8[state_base + r0_hi * 128 + col0]) * scale : 0.0f;
+            float old0_3 = (chunk > 0) ? float(state_arena_fp8[state_base + r0_hi * 128 + col1]) * scale : 0.0f;
+
+            float old1_0 = (chunk > 0) ? float(state_arena_fp8[state_base + r1_lo * 128 + col0]) * scale : 0.0f;
+            float old1_1 = (chunk > 0) ? float(state_arena_fp8[state_base + r1_lo * 128 + col1]) * scale : 0.0f;
+            float old1_2 = (chunk > 0) ? float(state_arena_fp8[state_base + r1_hi * 128 + col0]) * scale : 0.0f;
+            float old1_3 = (chunk > 0) ? float(state_arena_fp8[state_base + r1_hi * 128 + col1]) * scale : 0.0f;
+
+            state_arena_fp8[state_base + r0_lo * 128 + col0] = __nv_fp8_e4m3((alpha_chunk * old0_0 + c_s0[0]) * inv_scale);
+            state_arena_fp8[state_base + r0_lo * 128 + col1] = __nv_fp8_e4m3((alpha_chunk * old0_1 + c_s0[1]) * inv_scale);
+            state_arena_fp8[state_base + r0_hi * 128 + col0] = __nv_fp8_e4m3((alpha_chunk * old0_2 + c_s0[2]) * inv_scale);
+            state_arena_fp8[state_base + r0_hi * 128 + col1] = __nv_fp8_e4m3((alpha_chunk * old0_3 + c_s0[3]) * inv_scale);
+
+            state_arena_fp8[state_base + r1_lo * 128 + col0] = __nv_fp8_e4m3((alpha_chunk * old1_0 + c_s1[0]) * inv_scale);
+            state_arena_fp8[state_base + r1_lo * 128 + col1] = __nv_fp8_e4m3((alpha_chunk * old1_1 + c_s1[1]) * inv_scale);
+            state_arena_fp8[state_base + r1_hi * 128 + col0] = __nv_fp8_e4m3((alpha_chunk * old1_2 + c_s1[2]) * inv_scale);
+            state_arena_fp8[state_base + r1_hi * 128 + col1] = __nv_fp8_e4m3((alpha_chunk * old1_3 + c_s1[3]) * inv_scale);
+        }
+        __syncthreads();
     }
 }
 

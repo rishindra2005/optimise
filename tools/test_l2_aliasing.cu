@@ -110,11 +110,11 @@ int main() {
 
     // Verify Dynamic Page Table Allocation (No 256 Overflow)
     printf("3. Dynamic Page Table Check (B=%d, S=%d):\n", B, S);
-    printf("   max_pages_per_seq: %d (S/16 = %d/16 = %d)\n", ws.max_pages_per_seq, S, S / 16);
+    printf("   max_pages_per_seq: %d (S/64 = %d/64 = %d)\n", ws.max_pages_per_seq, S, S / 64);
     printf("   num_pages:         %d\n", ws.num_pages);
     printf("   page_table_bytes:  %zu bytes (%.2f KB)\n", ws.page_table_bytes, (double)ws.page_table_bytes / 1024.0);
-    if (ws.max_pages_per_seq == 512 && ws.num_pages == 16384) {
-        printf("   [PASS] Page table dynamically accommodates long context S=8192 without 256-page overflow!\n");
+    if (ws.max_pages_per_seq == 128 && ws.num_pages == 4096) {
+        printf("   [PASS] Page table dynamically accommodates long context S=8192 with P=64 super-pages!\n");
     } else {
         printf("   [FAIL] Page table dimension mismatch!\n");
         return 1;

@@ -43,6 +43,18 @@ float qwen35_engine_benchmark_prefill(void* handle, int seq_len);
 float qwen35_engine_benchmark_decode_sweep(void* handle, int num_steps, int current_seq_len);
 size_t qwen35_engine_get_vram_bytes(void* handle);
 
+// Campaign 9: Speculative MTP K=3 Verification API
+int qwen35_forward_mtp_verify_step(
+    void* handle,
+    const int32_t* h_token_ids,
+    int32_t* h_accepted_tokens,
+    int* h_num_accepted);
+
+float qwen35_engine_benchmark_mtp_verify(
+    void* handle,
+    int num_steps,
+    float* out_effective_tokens_per_step);
+
 #ifdef __cplusplus
 }
 #endif

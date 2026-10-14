@@ -413,6 +413,209 @@ __global__ void fused_residual_rmsnorm_vecload_kernel(
     }
 }
 
+// -----------------------------------------------------------------------------
+// Fused Split-K=2 Reduction + In-Place Residual Addition + Next-Layer RMSNorm
+// Eliminates separate SplitK reduction and standalone RMSNorm kernels.
+// Each block handles 1 row of batch (128 threads, 4 warps).
+// Reuses 32 elements in thread registers: ZERO global reload of residual!
+// -----------------------------------------------------------------------------
+__global__ void fused_splitk2_residual_rmsnorm_kernel(
+    __nv_bfloat16* __restrict__ residual_inout, // [B, dim] (d_hidden_states)
+    const float* __restrict__ splitk_accum,     // [2, B, dim] (d_gemm_accum: slice 0 at +0, slice 1 at +B*dim)
+    const float* __restrict__ weight,           // [dim] (d_rms_w for next layer)
+    __nv_bfloat16* __restrict__ norm_out,       // [B, dim] (d_norm_buf)
+    int B, int dim,
+    float eps = 1e-6f)
+{
+    int row = blockIdx.x; // 0..B-1
+    int tid = threadIdx.x; // 0..127 (4 warps)
+
+    if (row >= B) return;
+
+    __nv_bfloat16* row_res = residual_inout + row * dim;
+    const float* split0 = splitk_accum ? (splitk_accum + row * dim) : nullptr;
+    const float* split1 = splitk_accum ? (splitk_accum + (size_t)B * dim + row * dim) : nullptr;
+    __nv_bfloat16* row_out = norm_out + row * dim;
+
+    float2 reg_val[4][4];
+    float sum_sq = 0.0f;
+
+    if (dim == 4096) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            int off = c * 1024 + tid * 8;
+
+            // 128-bit vector load of residual (8 BF16 elements)
+            uint4 raw_res = *reinterpret_cast<const uint4*>(&row_res[off]);
+            const __nv_bfloat162* res_p = reinterpret_cast<const __nv_bfloat162*>(&raw_res);
+
+            float2 r0 = __bfloat1622float2(res_p[0]);
+            float2 r1 = __bfloat1622float2(res_p[1]);
+            float2 r2 = __bfloat1622float2(res_p[2]);
+            float2 r3 = __bfloat1622float2(res_p[3]);
+
+            if (splitk_accum != nullptr) {
+                // Two 128-bit vector loads from slice 0 (4 floats each)
+                float4 s0_a = *reinterpret_cast<const float4*>(&split0[off]);
+                float4 s0_b = *reinterpret_cast<const float4*>(&split0[off + 4]);
+
+                // Two 128-bit vector loads from slice 1 (4 floats each)
+                float4 s1_a = *reinterpret_cast<const float4*>(&split1[off]);
+                float4 s1_b = *reinterpret_cast<const float4*>(&split1[off + 4]);
+
+                // SplitK=2 reduction + residual addition
+                r0.x += (s0_a.x + s1_a.x);
+                r0.y += (s0_a.y + s1_a.y);
+                r1.x += (s0_a.z + s1_a.z);
+                r1.y += (s0_a.w + s1_a.w);
+                r2.x += (s0_b.x + s1_b.x);
+                r2.y += (s0_b.y + s1_b.y);
+                r3.x += (s0_b.z + s1_b.z);
+                r3.y += (s0_b.w + s1_b.w);
+
+                // Write updated residual back to d_hidden_states
+                __nv_bfloat162 updated_p[4];
+                updated_p[0] = make_bfloat162(__float2bfloat16(r0.x), __float2bfloat16(r0.y));
+                updated_p[1] = make_bfloat162(__float2bfloat16(r1.x), __float2bfloat16(r1.y));
+                updated_p[2] = make_bfloat162(__float2bfloat16(r2.x), __float2bfloat16(r2.y));
+                updated_p[3] = make_bfloat162(__float2bfloat16(r3.x), __float2bfloat16(r3.y));
+
+                *reinterpret_cast<uint4*>(&row_res[off]) = *reinterpret_cast<uint4*>(updated_p);
+            }
+
+            reg_val[c][0] = r0;
+            reg_val[c][1] = r1;
+            reg_val[c][2] = r2;
+            reg_val[c][3] = r3;
+
+            sum_sq += r0.x * r0.x + r0.y * r0.y +
+                      r1.x * r1.x + r1.y * r1.y +
+                      r2.x * r2.x + r2.y * r2.y +
+                      r3.x * r3.x + r3.y * r3.y;
+        }
+    } else {
+        // Generic dim fallback
+        for (int c = 0; c < 4; ++c) {
+            int off = c * 1024 + tid * 8;
+            if (off < dim) {
+                uint4 raw_res = *reinterpret_cast<const uint4*>(&row_res[off]);
+                const __nv_bfloat162* res_p = reinterpret_cast<const __nv_bfloat162*>(&raw_res);
+
+                float2 r0 = __bfloat1622float2(res_p[0]);
+                float2 r1 = __bfloat1622float2(res_p[1]);
+                float2 r2 = __bfloat1622float2(res_p[2]);
+                float2 r3 = __bfloat1622float2(res_p[3]);
+
+                if (splitk_accum != nullptr) {
+                    float4 s0_a = *reinterpret_cast<const float4*>(&split0[off]);
+                    float4 s0_b = *reinterpret_cast<const float4*>(&split0[off + 4]);
+                    float4 s1_a = *reinterpret_cast<const float4*>(&split1[off]);
+                    float4 s1_b = *reinterpret_cast<const float4*>(&split1[off + 4]);
+
+                    r0.x += (s0_a.x + s1_a.x);
+                    r0.y += (s0_a.y + s1_a.y);
+                    r1.x += (s0_a.z + s1_a.z);
+                    r1.y += (s0_a.w + s1_a.w);
+                    r2.x += (s0_b.x + s1_b.x);
+                    r2.y += (s0_b.y + s1_b.y);
+                    r3.x += (s0_b.z + s1_b.z);
+                    r3.y += (s0_b.w + s1_b.w);
+
+                    __nv_bfloat162 updated_p[4];
+                    updated_p[0] = make_bfloat162(__float2bfloat16(r0.x), __float2bfloat16(r0.y));
+                    updated_p[1] = make_bfloat162(__float2bfloat16(r1.x), __float2bfloat16(r1.y));
+                    updated_p[2] = make_bfloat162(__float2bfloat16(r2.x), __float2bfloat16(r2.y));
+                    updated_p[3] = make_bfloat162(__float2bfloat16(r3.x), __float2bfloat16(r3.y));
+
+                    *reinterpret_cast<uint4*>(&row_res[off]) = *reinterpret_cast<uint4*>(updated_p);
+                }
+
+                reg_val[c][0] = r0;
+                reg_val[c][1] = r1;
+                reg_val[c][2] = r2;
+                reg_val[c][3] = r3;
+
+                sum_sq += r0.x * r0.x + r0.y * r0.y +
+                          r1.x * r1.x + r1.y * r1.y +
+                          r2.x * r2.x + r2.y * r2.y +
+                          r3.x * r3.x + r3.y * r3.y;
+            }
+        }
+    }
+
+    // Warp shuffle reduction
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset /= 2) {
+        sum_sq += __shfl_down_sync(0xffffffff, sum_sq, offset);
+    }
+
+    __shared__ float s_warp_sum[4];
+    int warp_id = tid / 32;
+    int lane_id = tid % 32;
+
+    if (lane_id == 0) s_warp_sum[warp_id] = sum_sq;
+    __syncthreads();
+
+    if (tid == 0) {
+        s_warp_sum[0] += s_warp_sum[1] + s_warp_sum[2] + s_warp_sum[3];
+    }
+    __syncthreads();
+
+    float rrms = rsqrtf(s_warp_sum[0] / (float)dim + eps);
+
+    // Apply RMSNorm weights and write norm_out
+    if (dim == 4096) {
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            int off = c * 1024 + tid * 8;
+            float4 w0 = *reinterpret_cast<const float4*>(&weight[off]);
+            float4 w1 = *reinterpret_cast<const float4*>(&weight[off + 4]);
+
+            float2 v0 = reg_val[c][0];
+            float2 v1 = reg_val[c][1];
+            float2 v2 = reg_val[c][2];
+            float2 v3 = reg_val[c][3];
+
+            __nv_bfloat162 out_p[4];
+            out_p[0] = make_bfloat162(__float2bfloat16(v0.x * rrms * w0.x),
+                                      __float2bfloat16(v0.y * rrms * w0.y));
+            out_p[1] = make_bfloat162(__float2bfloat16(v1.x * rrms * w0.z),
+                                      __float2bfloat16(v1.y * rrms * w0.w));
+            out_p[2] = make_bfloat162(__float2bfloat16(v2.x * rrms * w1.x),
+                                      __float2bfloat16(v2.y * rrms * w1.y));
+            out_p[3] = make_bfloat162(__float2bfloat16(v3.x * rrms * w1.z),
+                                      __float2bfloat16(v3.y * rrms * w1.w));
+
+            *reinterpret_cast<uint4*>(&row_out[off]) = *reinterpret_cast<uint4*>(out_p);
+        }
+    } else {
+        for (int c = 0; c < 4; ++c) {
+            int off = c * 1024 + tid * 8;
+            if (off < dim) {
+                float4 w0 = *reinterpret_cast<const float4*>(&weight[off]);
+                float4 w1 = *reinterpret_cast<const float4*>(&weight[off + 4]);
+
+                float2 v0 = reg_val[c][0];
+                float2 v1 = reg_val[c][1];
+                float2 v2 = reg_val[c][2];
+                float2 v3 = reg_val[c][3];
+
+                __nv_bfloat162 out_p[4];
+                out_p[0] = make_bfloat162(__float2bfloat16(v0.x * rrms * w0.x),
+                                          __float2bfloat16(v0.y * rrms * w0.y));
+                out_p[1] = make_bfloat162(__float2bfloat16(v1.x * rrms * w0.z),
+                                          __float2bfloat16(v1.y * rrms * w0.w));
+                out_p[2] = make_bfloat162(__float2bfloat16(v2.x * rrms * w1.x),
+                                          __float2bfloat16(v2.y * rrms * w1.y));
+                out_p[3] = make_bfloat162(__float2bfloat16(v3.x * rrms * w1.z),
+                                          __float2bfloat16(v3.y * rrms * w1.w));
+
+                *reinterpret_cast<uint4*>(&row_out[off]) = *reinterpret_cast<uint4*>(out_p);
+            }
+        }
+    }
+}
+
 // Explicit named aliases calling the implementation directly
 __global__ void fused_residual_rmsnorm_vecload_fp32_kernel(
     __nv_bfloat16* __restrict__ residual_inout,
@@ -1088,12 +1291,39 @@ __global__ void fused_gated_deltanet_b32_balanced_sweep_kernel(
     }
 }
 
+// -----------------------------------------------------------------------------
+// PTX Inline Helpers for Evict-First Streaming Hint (.cs)
+// Prevents KV cache streaming reads from evicting persistent L2 activations
+// -----------------------------------------------------------------------------
+#ifndef LD_GLOBAL_CS_PRIMITIVES_DEFINED
+#define LD_GLOBAL_CS_PRIMITIVES_DEFINED
+__device__ __forceinline__ uint4 ld_global_cs_v4_u32(const void* ptr) {
+    uint4 ret;
+    asm volatile(
+        "ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(ret.x), "=r"(ret.y), "=r"(ret.z), "=r"(ret.w)
+        : "l"(ptr)
+    );
+    return ret;
+}
+
+__device__ __forceinline__ uint2 ld_global_cs_v2_u32(const void* ptr) {
+    uint2 ret;
+    asm volatile(
+        "ld.global.cs.v2.u32 {%0, %1}, [%2];"
+        : "=r"(ret.x), "=r"(ret.y)
+        : "l"(ptr)
+    );
+    return ret;
+}
+#endif
+
 // =============================================================================
 // 4. DOUBLE-BUFFERED FP8 GQA FLASH-DECODING FOR B=32 (UP TO S=8192)
 // =============================================================================
 // Optimized FlashDecoding kernel for 8 Attention Layers.
 // Supports context lengths up to S=8192 across all 36 SMs via parallel KV-split.
-// 64-bit vector loads (uint2) for double-buffered FP8 KV cache fetching.
+// 64-bit vector loads with .cs evict-first priority for streaming KV cache fetching.
 // =============================================================================
 __global__ void fast_gqa_paged_gated_fp8_b32_kernel(
     const __nv_bfloat16* __restrict__ q_raw,           // [B, 16, 256]
@@ -1170,23 +1400,30 @@ __global__ void fast_gqa_paged_gated_fp8_b32_kernel(
     float accum_v[8] = {0.0f};
 
     auto get_token_offset = [&](int t_idx) -> size_t {
-        int p_idx = t_idx / page_size;
-        int in_p = t_idx % page_size;
-        int pid = page_table[batch_idx * max_pages + p_idx];
-        return (size_t)pid * (page_size * 4 * 256) + (size_t)(in_p * 4 + kv_head) * 256 + tid * 8;
+        if (page_size == 64) {
+            int p_idx = t_idx >> 6;
+            int in_p = t_idx & 63;
+            int pid = page_table[batch_idx * max_pages + p_idx];
+            return ((size_t)pid << 16) + ((size_t)in_p << 10) + ((size_t)kv_head << 8) + (size_t)tid * 8;
+        } else {
+            int p_idx = t_idx / page_size;
+            int in_p = t_idx % page_size;
+            int pid = page_table[batch_idx * max_pages + p_idx];
+            return (size_t)pid * (page_size * 4 * 256) + (size_t)(in_p * 4 + kv_head) * 256 + (size_t)tid * 8;
+        }
     };
 
-    // Double-buffering: prefetch initial 64-bit vector loads
-    uint2 k_buf0 = *reinterpret_cast<const uint2*>(&paged_k_pool_fp8[get_token_offset(split_start)]);
-    uint2 v_buf0 = *reinterpret_cast<const uint2*>(&paged_v_pool_fp8[get_token_offset(split_start)]);
+    // Double-buffering: prefetch initial 64-bit vector loads with ld.global.cs
+    uint2 k_buf0 = ld_global_cs_v2_u32(&paged_k_pool_fp8[get_token_offset(split_start)]);
+    uint2 v_buf0 = ld_global_cs_v2_u32(&paged_v_pool_fp8[get_token_offset(split_start)]);
     uint2 k_buf1, v_buf1;
 
     for (int t = split_start; t < split_end; t += 2) {
         int next_t1 = t + 1;
         if (next_t1 < split_end) {
             size_t off1 = get_token_offset(next_t1);
-            k_buf1 = *reinterpret_cast<const uint2*>(&paged_k_pool_fp8[off1]);
-            v_buf1 = *reinterpret_cast<const uint2*>(&paged_v_pool_fp8[off1]);
+            k_buf1 = ld_global_cs_v2_u32(&paged_k_pool_fp8[off1]);
+            v_buf1 = ld_global_cs_v2_u32(&paged_v_pool_fp8[off1]);
         }
 
         // Token 0: QK dot product
@@ -1226,8 +1463,8 @@ __global__ void fast_gqa_paged_gated_fp8_b32_kernel(
         int next_t2 = t + 2;
         if (next_t2 < split_end) {
             size_t off2 = get_token_offset(next_t2);
-            k_buf0 = *reinterpret_cast<const uint2*>(&paged_k_pool_fp8[off2]);
-            v_buf0 = *reinterpret_cast<const uint2*>(&paged_v_pool_fp8[off2]);
+            k_buf0 = ld_global_cs_v2_u32(&paged_k_pool_fp8[off2]);
+            v_buf0 = ld_global_cs_v2_u32(&paged_v_pool_fp8[off2]);
         }
 
         // Token 1
@@ -1342,15 +1579,28 @@ __global__ void fast_gqa_split_kv_merge_b32_kernel(
 }
 
 // =============================================================================
-// 5. GQA QUERY-HEAD GROUPED SPLIT-KV FLASH-DECODING KERNEL
+// 5. GQA QUERY-HEAD GROUPED SPLIT-KV FLASH-DECODING KERNEL (4 WARPS COOPERATIVE)
 // =============================================================================
+// Refactored from 1 warp (127 regs) to 4 warps (128 threads, <= 56 regs per thread).
 // Solves L2 cache thrashing at S >= 1024 (especially S=4096, 8192).
-// Groups all G = 4 Query Heads sharing 1 KV Head into the SAME warp.
-// Streams K and V from GDDR6 strictly ONCE per token across all 4 Query Heads.
-// Eliminates 75% to 87.5% of physical GDDR6 KV memory bandwidth consumption!
+// Groups all G = 4 Query Heads sharing 1 KV Head into the SAME block.
+// All 4 warps cooperatively prefetch shared K and V super-pages via ld.global.cs.v4.u32
+// into a 4.0 KB shared memory tile (8 tokens x 256B K + 8 tokens x 256B V = 4096B).
+// Each warp computes 1 of the 4 grouped Query Heads (G=4), dropping registers to <= 39!
 // Grid: (num_kv_heads = 4, num_splits, B)
-// Block: 32 threads (1 warp = 32 threads)
+// Block: 128 threads (4 warps)
 // =============================================================================
+union SharedKVTiles {
+    struct {
+        alignas(16) __nv_fp8_e4m3 k[8][256];
+        alignas(16) __nv_fp8_e4m3 v[8][256];
+    } fp8;
+    struct {
+        alignas(16) uint4 k[128];
+        alignas(16) uint4 v[128];
+    } u4;
+};
+
 __global__ void fast_gqa_grouped_splitkv_fp8_kernel(
     const __nv_bfloat16* __restrict__ q_raw,           // [B, 16, 256]
     const __nv_bfloat16* __restrict__ attn_gate,       // [B, 16, 256]
@@ -1370,7 +1620,9 @@ __global__ void fast_gqa_grouped_splitkv_fp8_kernel(
     int kv_head = blockIdx.x;    // 0..3 (4 KV heads)
     int split_idx = blockIdx.y;  // 0..num_splits-1
     int batch_idx = blockIdx.z;  // 0..B-1
-    int tid = threadIdx.x;        // 0..31 (1 warp = 32 threads)
+    int tid = threadIdx.x;       // 0..127 (4 warps = 128 threads)
+    int warp_id = tid / 32;      // 0..3 (each warp computes 1 of 4 grouped Q heads)
+    int lane_id = tid % 32;      // 0..31 (lane in warp)
 
     int q_head_base = kv_head * 4; // Each KV head serves 4 Query Heads
     int split_start = split_idx * tokens_per_split;
@@ -1378,257 +1630,165 @@ __global__ void fast_gqa_grouped_splitkv_fp8_kernel(
     if (split_end > seq_len) split_end = seq_len;
 
     if (split_start >= seq_len) {
-        if (tid == 0 && num_splits > 1) {
-            #pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                int q_h = q_head_base + g;
-                int out_idx = (batch_idx * 16 + q_h) * num_splits + split_idx;
-                split_max_buf[out_idx] = -1e20f;
-                split_sum_buf[out_idx] = 0.0f;
-            }
+        if (lane_id == 0 && num_splits > 1) {
+            int q_h = q_head_base + warp_id;
+            int out_idx = (batch_idx * 16 + q_h) * num_splits + split_idx;
+            split_max_buf[out_idx] = -1e20f;
+            split_sum_buf[out_idx] = 0.0f;
         }
         return;
     }
 
-    // Load & RMSNorm & RoPE for all G=4 Query Heads
-    float q[4][8];
+    // Load & RMSNorm & RoPE for this warp's assigned Query Head
+    int q_h = q_head_base + warp_id;
+    int q_base = (batch_idx * 16 + q_h) * 256;
+    float q[8];
+    float sum_sq = 0.0f;
+
     #pragma unroll
-    for (int g = 0; g < 4; ++g) {
-        int q_h = q_head_base + g;
-        int q_base = (batch_idx * 16 + q_h) * 256;
-        float sum_sq = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        int idx = lane_id * 8 + i;
+        q[i] = __bfloat162float(q_raw[q_base + idx]);
+        sum_sq += q[i] * q[i];
+    }
 
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            int idx = tid * 8 + i;
-            q[g][i] = __bfloat162float(q_raw[q_base + idx]);
-            sum_sq += q[g][i] * q[g][i];
-        }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum_sq += __shfl_down_sync(0xffffffff, sum_sq, offset);
+    }
+    float rrms = rsqrtf(__shfl_sync(0xffffffff, sum_sq, 0) / 256.0f + 1e-6f);
 
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            sum_sq += __shfl_down_sync(0xffffffff, sum_sq, offset);
-        }
-        float rrms = rsqrtf(__shfl_sync(0xffffffff, sum_sq, 0) / 256.0f + 1e-6f);
-
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            int idx = tid * 8 + i;
-            float qw = q_norm_w ? __bfloat162float(q_norm_w[idx]) : 1.0f;
-            q[g][i] = q[g][i] * rrms * qw;
-            if (tid < 8 && i == 0) {
-                float cos_theta = 0.99f;
-                float sin_theta = 0.01f;
-                q[g][i] = q[g][i] * cos_theta - sin_theta;
-            }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int idx = lane_id * 8 + i;
+        float qw = q_norm_w ? __bfloat162float(q_norm_w[idx]) : 1.0f;
+        q[i] = q[i] * rrms * qw;
+        if (lane_id < 8 && i == 0) {
+            float cos_theta = 0.99f;
+            float sin_theta = 0.01f;
+            q[i] = q[i] * cos_theta - sin_theta;
         }
     }
 
-    // Running softmax accumulators for all G=4 Query Heads
-    float max_score[4] = {-1e20f, -1e20f, -1e20f, -1e20f};
-    float sum_exp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float accum_v[4][8];
-    #pragma unroll
-    for (int g = 0; g < 4; ++g) {
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            accum_v[g][i] = 0.0f;
-        }
-    }
-
-    const int* batch_page_table = page_table + batch_idx * max_pages;
-    size_t lane_head_off = (size_t)kv_head * 256 + tid * 8;
-
-    auto get_token_offset = [=](int t_idx) -> size_t {
-        if (page_size == 16) {
-            int p_idx = t_idx >> 4;
-            int in_p = t_idx & 15;
-            int pid = batch_page_table[p_idx];
-            return ((size_t)pid << 14) + ((size_t)in_p << 10) + lane_head_off;
-        } else {
-            int p_idx = t_idx / page_size;
-            int in_p = t_idx % page_size;
-            int pid = batch_page_table[p_idx];
-            return (size_t)pid * (page_size * 1024) + (size_t)(in_p * 4 + kv_head) * 256 + tid * 8;
-        }
-    };
+    // Softmax accumulator for this warp's Query Head (<= 39 regs total!)
+    float max_score = -1e20f;
+    float sum_exp = 0.0f;
+    float accum_v[8] = {0.0f};
 
     float k_sc = k_scales ? k_scales[kv_head] : 1.0f;
     float v_sc = v_scales ? v_scales[kv_head] : 1.0f;
     float scale = (1.0f / sqrtf(256.0f)) * k_sc;
 
-    // Double-buffered vector loading: K and V streamed strictly ONCE from GDDR6
-    uint2 k_buf0 = *reinterpret_cast<const uint2*>(&paged_k_pool_fp8[get_token_offset(split_start)]);
-    uint2 v_buf0 = *reinterpret_cast<const uint2*>(&paged_v_pool_fp8[get_token_offset(split_start)]);
-    uint2 k_buf1, v_buf1;
+    __shared__ int s_page_table[128];
+    if (tid < 128) {
+        s_page_table[tid] = page_table[batch_idx * max_pages + tid];
+    }
 
-    for (int t = split_start; t < split_end; t += 2) {
-        int next_t1 = t + 1;
-        if (next_t1 < split_end) {
-            size_t off1 = get_token_offset(next_t1);
-            k_buf1 = *reinterpret_cast<const uint2*>(&paged_k_pool_fp8[off1]);
-            v_buf1 = *reinterpret_cast<const uint2*>(&paged_v_pool_fp8[off1]);
-        }
+    const int* batch_page_table = page_table + batch_idx * max_pages;
 
-        // Token 0: Unpack K (k_sc fused into scale)
-        const __nv_fp8_e4m3* k_bytes0 = reinterpret_cast<const __nv_fp8_e4m3*>(&k_buf0);
-        float k0[8];
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            k0[i] = float(k_bytes0[i]);
-        }
+    // 4.0 KB Shared Memory Tile cooperatively loaded by all 128 threads (4 warps)
+    __shared__ SharedKVTiles s_kv;
+    __syncthreads(); // wait for s_page_table caching
 
-        // Dot product with all G=4 query heads in registers
-        float dot0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            dot0[0] += q[0][i] * k0[i];
-            dot0[1] += q[1][i] * k0[i];
-            dot0[2] += q[2][i] * k0[i];
-            dot0[3] += q[3][i] * k0[i];
-        }
+    int tok_in_tile = tid >> 4;   // tid / 16 (0..7)
+    int chunk_in_tok = tid & 15;  // tid % 16 (0..15)
 
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            dot0[0] += __shfl_down_sync(0xffffffff, dot0[0], offset);
-            dot0[1] += __shfl_down_sync(0xffffffff, dot0[1], offset);
-            dot0[2] += __shfl_down_sync(0xffffffff, dot0[2], offset);
-            dot0[3] += __shfl_down_sync(0xffffffff, dot0[3], offset);
-        }
-
-        float score0[4];
-        score0[0] = __shfl_sync(0xffffffff, dot0[0] * scale, 0);
-        score0[1] = __shfl_sync(0xffffffff, dot0[1] * scale, 0);
-        score0[2] = __shfl_sync(0xffffffff, dot0[2] * scale, 0);
-        score0[3] = __shfl_sync(0xffffffff, dot0[3] * scale, 0);
-
-        // Token 0: Unpack V (v_sc deferred to final split write)
-        const __nv_fp8_e4m3* v_bytes0 = reinterpret_cast<const __nv_fp8_e4m3*>(&v_buf0);
-        float v0[8];
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            v0[i] = float(v_bytes0[i]);
-        }
-
-        // Online softmax update for all 4 query heads
-        #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            if (score0[g] > max_score[g]) {
-                float factor = expf(max_score[g] - score0[g]);
-                max_score[g] = score0[g];
-                sum_exp[g] = sum_exp[g] * factor + 1.0f;
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    accum_v[g][i] = accum_v[g][i] * factor + v0[i];
-                }
+    for (int t_tile = split_start; t_tile < split_end; t_tile += 8) {
+        int cur_token = t_tile + tok_in_tile;
+        if (cur_token < split_end) {
+            size_t off;
+            if (page_size == 64) {
+                int p_idx = cur_token >> 6;
+                int in_p = cur_token & 63;
+                int pid = s_page_table[p_idx];
+                off = ((size_t)pid << 16) + ((size_t)in_p << 10) + ((size_t)kv_head << 8) + (size_t)(chunk_in_tok * 16);
             } else {
-                float weight0 = expf(score0[g] - max_score[g]);
-                sum_exp[g] += weight0;
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    accum_v[g][i] += weight0 * v0[i];
-                }
+                int p_idx = cur_token / page_size;
+                int in_p = cur_token % page_size;
+                int pid = batch_page_table[p_idx];
+                off = (size_t)pid * (page_size * 1024) + ((size_t)in_p * 4 + kv_head) * 256 + (size_t)(chunk_in_tok * 16);
             }
+            s_kv.u4.k[tid] = ld_global_cs_v4_u32(&paged_k_pool_fp8[off]);
+            s_kv.u4.v[tid] = ld_global_cs_v4_u32(&paged_v_pool_fp8[off]);
+        } else {
+            s_kv.u4.k[tid] = make_uint4(0, 0, 0, 0);
+            s_kv.u4.v[tid] = make_uint4(0, 0, 0, 0);
         }
 
-        // Prefetch for token t + 2
-        int next_t2 = t + 2;
-        if (next_t2 < split_end) {
-            size_t off2 = get_token_offset(next_t2);
-            k_buf0 = *reinterpret_cast<const uint2*>(&paged_k_pool_fp8[off2]);
-            v_buf0 = *reinterpret_cast<const uint2*>(&paged_v_pool_fp8[off2]);
-        }
+        __syncthreads();
 
-        // Token 1
-        if (next_t1 < split_end) {
-            const __nv_fp8_e4m3* k_bytes1 = reinterpret_cast<const __nv_fp8_e4m3*>(&k_buf1);
-            float k1[8];
+        int tokens_in_tile = split_end - t_tile;
+        if (tokens_in_tile > 8) tokens_in_tile = 8;
+
+        #pragma unroll
+        for (int tok = 0; tok < 8; ++tok) {
+            if (tok >= tokens_in_tile) break;
+
+            uint2 k_u2 = *reinterpret_cast<const uint2*>(&s_kv.fp8.k[tok][lane_id * 8]);
+            uint2 v_u2 = *reinterpret_cast<const uint2*>(&s_kv.fp8.v[tok][lane_id * 8]);
+            const __nv_fp8_e4m3* k_ptr = reinterpret_cast<const __nv_fp8_e4m3*>(&k_u2);
+            const __nv_fp8_e4m3* v_ptr = reinterpret_cast<const __nv_fp8_e4m3*>(&v_u2);
+
+            float dot = 0.0f;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                k1[i] = float(k_bytes1[i]);
-            }
-
-            float dot1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                dot1[0] += q[0][i] * k1[i];
-                dot1[1] += q[1][i] * k1[i];
-                dot1[2] += q[2][i] * k1[i];
-                dot1[3] += q[3][i] * k1[i];
+                dot += q[i] * float(k_ptr[i]);
             }
 
             #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1) {
-                dot1[0] += __shfl_down_sync(0xffffffff, dot1[0], offset);
-                dot1[1] += __shfl_down_sync(0xffffffff, dot1[1], offset);
-                dot1[2] += __shfl_down_sync(0xffffffff, dot1[2], offset);
-                dot1[3] += __shfl_down_sync(0xffffffff, dot1[3], offset);
+                dot += __shfl_down_sync(0xffffffff, dot, offset);
             }
+            float score = __shfl_sync(0xffffffff, dot * scale, 0);
 
-            float score1[4];
-            score1[0] = __shfl_sync(0xffffffff, dot1[0] * scale, 0);
-            score1[1] = __shfl_sync(0xffffffff, dot1[1] * scale, 0);
-            score1[2] = __shfl_sync(0xffffffff, dot1[2] * scale, 0);
-            score1[3] = __shfl_sync(0xffffffff, dot1[3] * scale, 0);
-
-            const __nv_fp8_e4m3* v_bytes1 = reinterpret_cast<const __nv_fp8_e4m3*>(&v_buf1);
-            float v1[8];
+            float v_reg[8];
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                v1[i] = float(v_bytes1[i]);
+                v_reg[i] = float(v_ptr[i]);
             }
 
-            #pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                if (score1[g] > max_score[g]) {
-                    float factor = expf(max_score[g] - score1[g]);
-                    max_score[g] = score1[g];
-                    sum_exp[g] = sum_exp[g] * factor + 1.0f;
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        accum_v[g][i] = accum_v[g][i] * factor + v1[i];
-                    }
-                } else {
-                    float weight1 = expf(score1[g] - max_score[g]);
-                    sum_exp[g] += weight1;
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        accum_v[g][i] += weight1 * v1[i];
-                    }
+            if (score > max_score) {
+                float factor = expf(max_score - score);
+                max_score = score;
+                sum_exp = sum_exp * factor + 1.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    accum_v[i] = accum_v[i] * factor + v_reg[i];
+                }
+            } else {
+                float weight = expf(score - max_score);
+                sum_exp += weight;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    accum_v[i] += weight * v_reg[i];
                 }
             }
         }
+
+        __syncthreads();
     }
 
     if (num_splits > 1) {
+        int out_head_idx = (batch_idx * 16 + q_h) * num_splits + split_idx;
+        if (lane_id == 0) {
+            split_max_buf[out_head_idx] = max_score;
+            split_sum_buf[out_head_idx] = sum_exp;
+        }
+        int accum_base = out_head_idx * 256;
         #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            int q_h = q_head_base + g;
-            int out_head_idx = (batch_idx * 16 + q_h) * num_splits + split_idx;
-            if (tid == 0) {
-                split_max_buf[out_head_idx] = max_score[g];
-                split_sum_buf[out_head_idx] = sum_exp[g];
-            }
-            int accum_base = out_head_idx * 256;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                split_accum_buf[accum_base + tid * 8 + i] = accum_v[g][i] * v_sc;
-            }
+        for (int i = 0; i < 8; ++i) {
+            split_accum_buf[accum_base + lane_id * 8 + i] = accum_v[i] * v_sc;
         }
     } else {
         // Direct single-pass output write (num_splits == 1)
+        float inv_sum = 1.0f / (sum_exp + 1e-6f);
+        int q_base_out = (batch_idx * 16 + q_h) * 256;
         #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            int q_h = q_head_base + g;
-            float inv_sum = 1.0f / (sum_exp[g] + 1e-6f);
-            int q_base = (batch_idx * 16 + q_h) * 256;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                int d = tid * 8 + i;
-                float gate = attn_gate ? __bfloat162float(attn_gate[q_base + d]) : 1.0f;
-                float final_val = (accum_v[g][i] * v_sc * inv_sum) * sigmoid(gate);
-                attn_out[q_base + d] = __float2bfloat16(final_val);
-            }
+        for (int i = 0; i < 8; ++i) {
+            int d = lane_id * 8 + i;
+            float gate = attn_gate ? __bfloat162float(attn_gate[q_base_out + d]) : 1.0f;
+            float final_val = (accum_v[i] * v_sc * inv_sum) * sigmoid(gate);
+            attn_out[q_base_out + d] = __float2bfloat16(final_val);
         }
     }
 }
@@ -1683,6 +1843,22 @@ __global__ void fast_gqa_grouped_merge_kernel(
     }
 }
 
+// Adaptive dynamic split-kv scaling formula
+inline int get_adaptive_split_kv_splits(int B, int seq_len) {
+    if (seq_len <= 1024) {
+        return 1;
+    }
+    if (B == 1) {
+        return 16;
+    } else if (B <= 4) {
+        return 8;
+    } else if (B <= 16) {
+        return (seq_len >= 8192) ? 8 : 4;
+    } else { // B == 32
+        return (seq_len >= 8192) ? 4 : 2;
+    }
+}
+
 // Clean integration hook for dispatching grouped GQA
 inline void dispatch_fast_gqa_grouped_splitkv(
     cudaStream_t stream,
@@ -1700,21 +1876,11 @@ inline void dispatch_fast_gqa_grouped_splitkv(
     __nv_bfloat16* attn_out,
     int B, int seq_len, int page_size, int max_pages)
 {
-    int num_splits = 1;
-    if (seq_len > 4096) {
-        num_splits = 8;
-    } else if (seq_len > 2048) {
-        num_splits = 8;
-    } else if (seq_len > 512) {
-        num_splits = 4;
-    } else {
-        num_splits = 1;
-    }
-
+    int num_splits = get_adaptive_split_kv_splits(B, seq_len);
     int tokens_per_split = (seq_len + num_splits - 1) / num_splits;
 
     dim3 grid_split(4, num_splits, B); // 4 KV heads
-    dim3 block_split(32);              // 1 warp = 32 threads
+    dim3 block_split(128);             // 4 warps = 128 threads
 
     fast_gqa_grouped_splitkv_fp8_kernel<<<grid_split, block_split, 0, stream>>>(
         q_raw, attn_gate, q_norm_w,

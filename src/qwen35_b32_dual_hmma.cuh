@@ -80,6 +80,27 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
 }
 #endif
 
+#ifndef CP_ASYNC_CG_DEFINED
+#define CP_ASYNC_CG_DEFINED
+// Hardware L1-bypassing 16-byte asynchronous copy from Global to Shared Memory
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
+    uint32_t smem = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16;\n"
+        :
+        : "r"(smem), "l"(gmem_ptr)
+    );
+}
+
+__device__ __forceinline__ void cp_async_commit_group() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+
+__device__ __forceinline__ void cp_async_wait_group_0() {
+    asm volatile("cp.async.wait_group 0;\n" ::);
+}
+#endif
+
 // =============================================================================
 // 2. 36-SM OCCUPANCY-TUNED OUTPUT PROJECTION KERNEL (B=16, M=16, N_TILE=64)
 // Matrix: [M=16, K=4096] x [K=4096, N=4096]
@@ -136,17 +157,16 @@ __global__ void __launch_bounds__(256, 2) w4a16_gemm_b16_out_proj_kernel(
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     int smem_buf = 0;
 
-    // Preload first K=64 tile into shared memory buffer 0
+    // Preload first K=64 tile into shared memory buffer 0 via hardware L1-bypassing cp.async.cg DMA
     if (tid >= 128 && a_load_row < M && a_load_col < K) {
-        *reinterpret_cast<uint4*>(&sA[0][a_load_row][a_load_col]) = 
-            *reinterpret_cast<const uint4*>(&A[a_load_row * K + a_load_col]);
+        cp_async_cg_16(&sA[0][a_load_row][a_load_col], &A[a_load_row * K + a_load_col]);
     }
     if (tid < 128) {
         const uint4* w_src = &W_q4[0 * w_tile_stride + tile_n_128 * 256 + w_load_offset];
-        asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                     : "=r"(sW[0][tid].x), "=r"(sW[0][tid].y), "=r"(sW[0][tid].z), "=r"(sW[0][tid].w)
-                     : "l"(w_src));
+        cp_async_cg_16(&sW[0][tid], w_src);
     }
+    cp_async_commit_group();
+    cp_async_wait_group_0();
     __syncthreads();
 
     // Main K-loop (K_step = 64)
@@ -156,16 +176,13 @@ __global__ void __launch_bounds__(256, 2) w4a16_gemm_b16_out_proj_kernel(
 
         if (next_k < K) {
             if (tid >= 128 && a_load_row < M && (next_k + a_load_col) < K) {
-                *reinterpret_cast<uint4*>(&sA[next_smem_buf][a_load_row][a_load_col]) = 
-                    *reinterpret_cast<const uint4*>(&A[a_load_row * K + (next_k + a_load_col)]);
+                cp_async_cg_16(&sA[next_smem_buf][a_load_row][a_load_col], &A[a_load_row * K + (next_k + a_load_col)]);
             }
             if (tid < 128) {
                 const uint4* next_w_src = &W_q4[(next_k / 64) * w_tile_stride + tile_n_128 * 256 + w_load_offset];
-                asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                             : "=r"(sW[next_smem_buf][tid].x), "=r"(sW[next_smem_buf][tid].y), 
-                               "=r"(sW[next_smem_buf][tid].z), "=r"(sW[next_smem_buf][tid].w)
-                             : "l"(next_w_src));
+                cp_async_cg_16(&sW[next_smem_buf][tid], next_w_src);
             }
+            cp_async_commit_group();
         }
 
         #pragma unroll
@@ -198,10 +215,12 @@ __global__ void __launch_bounds__(256, 2) w4a16_gemm_b16_out_proj_kernel(
             __nv_bfloat162 b0_v0 = unpack_4bit_bf16_fast(raw_b0 >> shift);
             __nv_bfloat162 b1_v0 = unpack_4bit_bf16_fast(raw_b1 >> shift);
             uint32_t b_frag0[2] = {*reinterpret_cast<uint32_t*>(&b0_v0), *reinterpret_cast<uint32_t*>(&b1_v0)};
-
             mma_m16n8k16_bf16(c, a_frag, b_frag0);
         }
 
+        if (next_k < K) {
+            cp_async_wait_group_0();
+        }
         __syncthreads();
         smem_buf = next_smem_buf;
     }
@@ -292,19 +311,18 @@ __global__ void __launch_bounds__(256, 2) w4a16_gemm_b32_engine_kernel(
 
         int smem_buf = 0;
 
-        // Preload first K=64 tile into shared memory buffer 0: 100% coalesced 4096-byte DRAM burst!
-        const uint4* w_src = &W_q4[(k_start / 64) * w_tile_stride + tile_n * 256 + tid];
-        asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                     : "=r"(sW[0][tid].x), "=r"(sW[0][tid].y), "=r"(sW[0][tid].z), "=r"(sW[0][tid].w)
-                     : "l"(w_src));
+        // Preload first K=64 tile into shared memory buffer 0 via hardware L1-bypassing cp.async.cg DMA
+        if (k_start < k_end) {
+            const uint4* w_src = &W_q4[(k_start / 64) * w_tile_stride + tile_n * 256 + tid];
+            cp_async_cg_16(&sW[0][tid], w_src);
 
-        if (a_row < M && (k_start + a_col) < K) {
-            *reinterpret_cast<uint4*>(&sA[0][a_row][a_col]) = 
-                *reinterpret_cast<const uint4*>(&A[a_row * K + (k_start + a_col)]);
-        } else {
-            *reinterpret_cast<uint4*>(&sA[0][a_row][a_col]) = make_uint4(0, 0, 0, 0);
+            const __nv_bfloat16* a_src = &A[a_row * K + (k_start + a_col)];
+            cp_async_cg_16(&sA[0][a_row][a_col], a_src);
+
+            cp_async_commit_group();
+            cp_async_wait_group_0();
+            __syncthreads();
         }
-        __syncthreads();
 
         for (int k_idx = k_start; k_idx < k_end; k_idx += 64) {
             int next_k = k_idx + 64;
@@ -312,17 +330,12 @@ __global__ void __launch_bounds__(256, 2) w4a16_gemm_b32_engine_kernel(
 
             if (next_k < k_end) {
                 const uint4* next_w_src = &W_q4[(next_k / 64) * w_tile_stride + tile_n * 256 + tid];
-                asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                             : "=r"(sW[next_smem_buf][tid].x), "=r"(sW[next_smem_buf][tid].y),
-                               "=r"(sW[next_smem_buf][tid].z), "=r"(sW[next_smem_buf][tid].w)
-                             : "l"(next_w_src));
+                cp_async_cg_16(&sW[next_smem_buf][tid], next_w_src);
 
-                if (a_row < M && (next_k + a_col) < K) {
-                    *reinterpret_cast<uint4*>(&sA[next_smem_buf][a_row][a_col]) = 
-                        *reinterpret_cast<const uint4*>(&A[a_row * K + (next_k + a_col)]);
-                } else {
-                    *reinterpret_cast<uint4*>(&sA[next_smem_buf][a_row][a_col]) = make_uint4(0, 0, 0, 0);
-                }
+                const __nv_bfloat16* next_a_src = &A[a_row * K + (next_k + a_col)];
+                cp_async_cg_16(&sA[next_smem_buf][a_row][a_col], next_a_src);
+
+                cp_async_commit_group();
             }
 
             #pragma unroll
@@ -379,6 +392,9 @@ __global__ void __launch_bounds__(256, 2) w4a16_gemm_b32_engine_kernel(
                 mma_m16n8k16_bf16(c1_m1, a_frag_m1, b_frag1);
             }
 
+            if (next_k < k_end) {
+                cp_async_wait_group_0();
+            }
             __syncthreads();
             smem_buf = next_smem_buf;
         }
@@ -463,26 +479,27 @@ __global__ void __launch_bounds__(256, 2) w4a16_gemm_b32_engine_kernel(
             }
         } else {
             if (C_accum != nullptr) {
-                // AtomicAdd for SplitK > 1 (e.g. Down GEMM)
+                // Non-atomic direct write to split-K slice buffer (slice_k * M * N)
+                float* slice_accum = C_accum + (size_t)slice_k * (M * N);
                 // M0
-                if (r_lo_m0 < M && out_c0 < N) atomicAdd(&C_accum[r_lo_m0 * N + out_c0], c0_m0[0] * scale_factor);
-                if (r_lo_m0 < M && out_c1 < N) atomicAdd(&C_accum[r_lo_m0 * N + out_c1], c0_m0[1] * scale_factor);
-                if (r_hi_m0 < M && out_c0 < N) atomicAdd(&C_accum[r_hi_m0 * N + out_c0], c0_m0[2] * scale_factor);
-                if (r_hi_m0 < M && out_c1 < N) atomicAdd(&C_accum[r_hi_m0 * N + out_c1], c0_m0[3] * scale_factor);
-                if (r_lo_m0 < M && out_c2 < N) atomicAdd(&C_accum[r_lo_m0 * N + out_c2], c1_m0[0] * scale_factor);
-                if (r_lo_m0 < M && out_c3 < N) atomicAdd(&C_accum[r_lo_m0 * N + out_c3], c1_m0[1] * scale_factor);
-                if (r_hi_m0 < M && out_c2 < N) atomicAdd(&C_accum[r_hi_m0 * N + out_c2], c1_m0[2] * scale_factor);
-                if (r_hi_m0 < M && out_c3 < N) atomicAdd(&C_accum[r_hi_m0 * N + out_c3], c1_m0[3] * scale_factor);
+                if (r_lo_m0 < M && out_c0 < N) slice_accum[r_lo_m0 * N + out_c0] = c0_m0[0] * scale_factor;
+                if (r_lo_m0 < M && out_c1 < N) slice_accum[r_lo_m0 * N + out_c1] = c0_m0[1] * scale_factor;
+                if (r_hi_m0 < M && out_c0 < N) slice_accum[r_hi_m0 * N + out_c0] = c0_m0[2] * scale_factor;
+                if (r_hi_m0 < M && out_c1 < N) slice_accum[r_hi_m0 * N + out_c1] = c0_m0[3] * scale_factor;
+                if (r_lo_m0 < M && out_c2 < N) slice_accum[r_lo_m0 * N + out_c2] = c1_m0[0] * scale_factor;
+                if (r_lo_m0 < M && out_c3 < N) slice_accum[r_lo_m0 * N + out_c3] = c1_m0[1] * scale_factor;
+                if (r_hi_m0 < M && out_c2 < N) slice_accum[r_hi_m0 * N + out_c2] = c1_m0[2] * scale_factor;
+                if (r_hi_m0 < M && out_c3 < N) slice_accum[r_hi_m0 * N + out_c3] = c1_m0[3] * scale_factor;
 
                 // M1
-                if (r_lo_m1 < M && out_c0 < N) atomicAdd(&C_accum[r_lo_m1 * N + out_c0], c0_m1[0] * scale_factor);
-                if (r_lo_m1 < M && out_c1 < N) atomicAdd(&C_accum[r_lo_m1 * N + out_c1], c0_m1[1] * scale_factor);
-                if (r_hi_m1 < M && out_c0 < N) atomicAdd(&C_accum[r_hi_m1 * N + out_c0], c0_m1[2] * scale_factor);
-                if (r_hi_m1 < M && out_c1 < N) atomicAdd(&C_accum[r_hi_m1 * N + out_c1], c0_m1[3] * scale_factor);
-                if (r_lo_m1 < M && out_c2 < N) atomicAdd(&C_accum[r_lo_m1 * N + out_c2], c1_m1[0] * scale_factor);
-                if (r_lo_m1 < M && out_c3 < N) atomicAdd(&C_accum[r_lo_m1 * N + out_c3], c1_m1[1] * scale_factor);
-                if (r_hi_m1 < M && out_c2 < N) atomicAdd(&C_accum[r_hi_m1 * N + out_c2], c1_m1[2] * scale_factor);
-                if (r_hi_m1 < M && out_c3 < N) atomicAdd(&C_accum[r_hi_m1 * N + out_c3], c1_m1[3] * scale_factor);
+                if (r_lo_m1 < M && out_c0 < N) slice_accum[r_lo_m1 * N + out_c0] = c0_m1[0] * scale_factor;
+                if (r_lo_m1 < M && out_c1 < N) slice_accum[r_lo_m1 * N + out_c1] = c0_m1[1] * scale_factor;
+                if (r_hi_m1 < M && out_c0 < N) slice_accum[r_hi_m1 * N + out_c0] = c0_m1[2] * scale_factor;
+                if (r_hi_m1 < M && out_c1 < N) slice_accum[r_hi_m1 * N + out_c1] = c0_m1[3] * scale_factor;
+                if (r_lo_m1 < M && out_c2 < N) slice_accum[r_lo_m1 * N + out_c2] = c1_m1[0] * scale_factor;
+                if (r_lo_m1 < M && out_c3 < N) slice_accum[r_lo_m1 * N + out_c3] = c1_m1[1] * scale_factor;
+                if (r_hi_m1 < M && out_c2 < N) slice_accum[r_hi_m1 * N + out_c2] = c1_m1[2] * scale_factor;
+                if (r_hi_m1 < M && out_c3 < N) slice_accum[r_hi_m1 * N + out_c3] = c1_m1[3] * scale_factor;
             }
         }
     }
@@ -494,7 +511,7 @@ __global__ void __launch_bounds__(256, 2) w4a16_gemm_b32_engine_kernel(
 // Evaluates M0 (0..15) and M1 (16..31) in registers simultaneously
 // Writes exactly 32 x 388 ArgmaxCandidate pairs directly to L2 cache (<100 KB)
 // =============================================================================
-__global__ void __launch_bounds__(256, 4) w4a16_lm_head_b32_tile_argmax_kernel(
+__global__ void __launch_bounds__(256, 2) w4a16_lm_head_b32_tile_argmax_kernel(
     const __nv_bfloat16* __restrict__ A,          // [M=32, K=4096]
     const uint4* __restrict__ W_q4,               // [K / 64, N / 128, 256] standard 128-col layout
     const __nv_bfloat16* __restrict__ scales,     // optional
@@ -510,12 +527,14 @@ __global__ void __launch_bounds__(256, 4) w4a16_lm_head_b32_tile_argmax_kernel(
     int n_tiles = (N + 127) / 128; // 1940 tiles
     int w_tile_stride = n_tiles * 256;
 
-    // Direct Register Weight Streaming Shared Memory:
-    // sA: compact single-buffer [32][72] (4608 bytes)
+    // Hardware cp.async.cg Double-Buffered Shared Memory:
+    // sA: double-buffered [2][32][72] (9.0 KB) padded to 72 to eliminate 8-way bank conflicts
+    // sW: double-buffered [2][256] uint4 (8.0 KB) exactly 64x128 4-bit weight tile
     // s_warp_max & id: [32][8] (2048 bytes)
     // s_run_max & id: [32] (256 bytes)
-    // Total SMEM: 6912 bytes (6.75 KB <= 9.0 KB budget)
-    __shared__ __align__(128) __nv_bfloat16 sA[32][72];
+    // Total SMEM: 19712 bytes (19.25 KB <= 48 KB budget)
+    __shared__ __align__(128) __nv_bfloat16 sA[2][32][72];
+    __shared__ __align__(128) uint4 sW[2][256];
     __shared__ float s_warp_max[32][8];
     __shared__ int32_t s_warp_id[32][8];
     __shared__ float s_run_max[32];
@@ -529,106 +548,104 @@ __global__ void __launch_bounds__(256, 4) w4a16_lm_head_b32_tile_argmax_kernel(
     __syncthreads();
 
     uint32_t shift = 4 * (lane_id % 4);
+    int a_row = tid >> 3;         // 0..31
+    int a_col = (tid & 7) << 3;   // 0..56
     int row_in_warp = lane_id / 4; // 0..7
-    int b_sub = row_in_warp / 4;   // 0 or 1
 
     for (int tile_n = blockIdx.x; tile_n < n_tiles; tile_n += gridDim.x) {
         int n_base = tile_n * 128;
-        int w_tile_warp = tile_n * 256 + warp_id * 8;
 
         float c0_m0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float c1_m0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float c0_m1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float c1_m1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
+        int smem_buf = 0;
+
+        // Preload first K=64 tile into shared memory buffer 0 via hardware cp.async.cg DMA
+        const uint4* w_src = &W_q4[0 * w_tile_stride + tile_n * 256 + tid];
+        cp_async_cg_16(&sW[0][tid], w_src);
+
+        const __nv_bfloat16* a_src = &A[a_row * K + a_col];
+        cp_async_cg_16(&sA[0][a_row][a_col], a_src);
+
+        cp_async_commit_group();
+        cp_async_wait_group_0();
+        __syncthreads();
+
         for (int k_idx = 0; k_idx < K; k_idx += 64) {
-            // Cooperative load of compact activation tile sA[32][72]
-            int a_row = tid >> 3;         // 0..31
-            int a_col = (tid & 7) << 3;   // 0..56
-            if (a_row < M && (k_idx + a_col) < K) {
-                *reinterpret_cast<uint4*>(&sA[a_row][a_col]) = 
-                    *reinterpret_cast<const uint4*>(&A[a_row * K + (k_idx + a_col)]);
-            } else if (a_row < 32 && a_col < 64) {
-                *reinterpret_cast<uint4*>(&sA[a_row][a_col]) = make_uint4(0, 0, 0, 0);
+            int next_k = k_idx + 64;
+            int next_smem_buf = 1 - smem_buf;
+
+            if (next_k < K) {
+                const uint4* next_w_src = &W_q4[(next_k / 64) * w_tile_stride + tile_n * 256 + tid];
+                cp_async_cg_16(&sW[next_smem_buf][tid], next_w_src);
+
+                const __nv_bfloat16* next_a_src = &A[a_row * K + (next_k + a_col)];
+                cp_async_cg_16(&sA[next_smem_buf][a_row][a_col], next_a_src);
+
+                cp_async_commit_group();
             }
-            __syncthreads();
 
-            int a_r0_m0 = row_in_warp;
-            int a_r1_m0 = a_r0_m0 + 8;
-            int a_r0_m1 = 16 + a_r0_m0;
-            int a_r1_m1 = 16 + a_r1_m0;
-            int w_k_base = (k_idx / 64) * w_tile_stride + w_tile_warp;
-
-            #pragma unroll 1
+            #pragma unroll
             for (int sub_k = 0; sub_k < 64; sub_k += 16) {
                 int k_sub_idx = sub_k / 16;
                 int a_c0 = sub_k + 2 * (lane_id % 4);
                 int a_c1 = a_c0 + 8;
 
-                // Load A fragment for M0 (rows 0..15)
+                int a_r0_m0 = lane_id / 4;
+                int a_r1_m0 = a_r0_m0 + 8;
                 uint32_t a_frag_m0[4] = {
-                    *reinterpret_cast<const uint32_t*>(&sA[a_r0_m0][a_c0]),
-                    *reinterpret_cast<const uint32_t*>(&sA[a_r1_m0][a_c0]),
-                    *reinterpret_cast<const uint32_t*>(&sA[a_r0_m0][a_c1]),
-                    *reinterpret_cast<const uint32_t*>(&sA[a_r1_m0][a_c1])
+                    *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r0_m0][a_c0]),
+                    *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r1_m0][a_c0]),
+                    *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r0_m0][a_c1]),
+                    *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r1_m0][a_c1])
                 };
 
-                // Load A fragment for M1 (rows 16..31)
+                int a_r0_m1 = 16 + a_r0_m0;
+                int a_r1_m1 = 16 + a_r1_m0;
                 uint32_t a_frag_m1[4] = {
-                    *reinterpret_cast<const uint32_t*>(&sA[a_r0_m1][a_c0]),
-                    *reinterpret_cast<const uint32_t*>(&sA[a_r1_m1][a_c0]),
-                    *reinterpret_cast<const uint32_t*>(&sA[a_r0_m1][a_c1]),
-                    *reinterpret_cast<const uint32_t*>(&sA[a_r1_m1][a_c1])
+                    *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r0_m1][a_c0]),
+                    *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r1_m1][a_c0]),
+                    *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r0_m1][a_c1]),
+                    *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r1_m1][a_c1])
                 };
 
-                // DIRECT REGISTER WEIGHT STREAMING (No shared memory staging for W!)
-                int w_global_base = w_k_base + k_sub_idx * 64;
+                int w_base = k_sub_idx * 64 + warp_id * 8;
+                int b_col_idx = lane_id / 4;
 
-                // Sub-tile 0 (cols 0..7)
-                uint4 w_vec;
-                const uint4* w_ptr0 = &W_q4[w_global_base + b_sub];
-                asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                             : "=r"(w_vec.x), "=r"(w_vec.y), "=r"(w_vec.z), "=r"(w_vec.w)
-                             : "l"(w_ptr0));
-                uint32_t raw_b0 = (row_in_warp % 4 == 0) ? w_vec.x : ((row_in_warp % 4 == 1) ? w_vec.y : ((row_in_warp % 4 == 2) ? w_vec.z : w_vec.w));
+                uint4 w_vec0 = sW[smem_buf][w_base + (b_col_idx / 4)];
+                uint4 w_vec1 = sW[smem_buf][w_base + 2 + (b_col_idx / 4)];
+
+                uint32_t raw_b0 = (b_col_idx % 4 == 0) ? w_vec0.x : ((b_col_idx % 4 == 1) ? w_vec0.y : ((b_col_idx % 4 == 2) ? w_vec0.z : w_vec0.w));
+                uint32_t raw_b1 = (b_col_idx % 4 == 0) ? w_vec1.x : ((b_col_idx % 4 == 1) ? w_vec1.y : ((b_col_idx % 4 == 2) ? w_vec1.z : w_vec1.w));
+
                 __nv_bfloat162 b0_v0 = unpack_4bit_bf16_fast(raw_b0 >> shift);
-
-                const uint4* w_ptr1 = &W_q4[w_global_base + 2 + b_sub];
-                asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                             : "=r"(w_vec.x), "=r"(w_vec.y), "=r"(w_vec.z), "=r"(w_vec.w)
-                             : "l"(w_ptr1));
-                uint32_t raw_b1 = (row_in_warp % 4 == 0) ? w_vec.x : ((row_in_warp % 4 == 1) ? w_vec.y : ((row_in_warp % 4 == 2) ? w_vec.z : w_vec.w));
                 __nv_bfloat162 b1_v0 = unpack_4bit_bf16_fast(raw_b1 >> shift);
-
                 uint32_t b_frag0[2] = {*reinterpret_cast<uint32_t*>(&b0_v0), *reinterpret_cast<uint32_t*>(&b1_v0)};
 
-                // Dual HMMA for first 8 columns (ZERO inner barriers!):
                 mma_m16n8k16_bf16(c0_m0, a_frag_m0, b_frag0);
                 mma_m16n8k16_bf16(c0_m1, a_frag_m1, b_frag0);
 
-                // Sub-tile 1 (cols 8..15)
-                const uint4* w_ptr2 = &W_q4[w_global_base + 4 + b_sub];
-                asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                             : "=r"(w_vec.x), "=r"(w_vec.y), "=r"(w_vec.z), "=r"(w_vec.w)
-                             : "l"(w_ptr2));
-                uint32_t raw_b2 = (row_in_warp % 4 == 0) ? w_vec.x : ((row_in_warp % 4 == 1) ? w_vec.y : ((row_in_warp % 4 == 2) ? w_vec.z : w_vec.w));
+                uint4 w_vec2 = sW[smem_buf][w_base + 4 + (b_col_idx / 4)];
+                uint4 w_vec3 = sW[smem_buf][w_base + 6 + (b_col_idx / 4)];
+
+                uint32_t raw_b2 = (b_col_idx % 4 == 0) ? w_vec2.x : ((b_col_idx % 4 == 1) ? w_vec2.y : ((b_col_idx % 4 == 2) ? w_vec2.z : w_vec2.w));
+                uint32_t raw_b3 = (b_col_idx % 4 == 0) ? w_vec3.x : ((b_col_idx % 4 == 1) ? w_vec3.y : ((b_col_idx % 4 == 2) ? w_vec3.z : w_vec3.w));
+
                 __nv_bfloat162 b0_v1 = unpack_4bit_bf16_fast(raw_b2 >> shift);
-
-                const uint4* w_ptr3 = &W_q4[w_global_base + 6 + b_sub];
-                asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                             : "=r"(w_vec.x), "=r"(w_vec.y), "=r"(w_vec.z), "=r"(w_vec.w)
-                             : "l"(w_ptr3));
-                uint32_t raw_b3 = (row_in_warp % 4 == 0) ? w_vec.x : ((row_in_warp % 4 == 1) ? w_vec.y : ((row_in_warp % 4 == 2) ? w_vec.z : w_vec.w));
                 __nv_bfloat162 b1_v1 = unpack_4bit_bf16_fast(raw_b3 >> shift);
-
                 uint32_t b_frag1[2] = {*reinterpret_cast<uint32_t*>(&b0_v1), *reinterpret_cast<uint32_t*>(&b1_v1)};
 
-                // Dual HMMA for second 8 columns (ZERO inner barriers!):
                 mma_m16n8k16_bf16(c1_m0, a_frag_m0, b_frag1);
                 mma_m16n8k16_bf16(c1_m1, a_frag_m1, b_frag1);
             }
 
+            if (next_k < K) {
+                cp_async_wait_group_0();
+            }
             __syncthreads();
+            smem_buf = next_smem_buf;
         }
 
         // =====================================================================

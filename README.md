@@ -10,9 +10,11 @@ High-performance, bare-metal CUDA inference engine and micro-benchmarking suite 
   - Full C/C++ engine runtime interfacing via ctypes/C ABI.
   - Zero Python-overhead forward pass inside a persistent CUDA Graph.
   - Layer-level pipelining and L2 cache persistence targeting AD106 (32MB L2 cache).
-  - **1,000+ Tokens/Sec Barrier Broken**: 1,078.65 tok/s at $B=32$ (6.02x vs vLLM, 24.91x vs Ollama) and 796.75 tok/s at $B=16$.
-  - Single-user $B=1$ decode: 58.88 tok/s sustaining 246.0 GB/s (96.1% GDDR6 bus peak).
-  - Detailed telemetry and hardware audit report: [`bare_metal_cuda_engine_benchmark_report.md`](file:///home/rishi/Desktop/tmp/optimise/benchmarks/bare_metal_cuda_engine_benchmark_report.md).
+  - **Speculative MTP K=3 Engine**: Delivers up to **3,914.86 tokens/sec** at $B=32$ (21.86x vs vLLM) and **2,671.82 tokens/sec** at $B=16$ (14.92x vs vLLM).
+  - **Standard Autoregressive Decode**: 1,254.72 tok/s at $B=32$ (25.50 ms latency) and 896.87 tok/s at $B=16$ (17.84 ms latency).
+  - Single-user $B=1$ decode: 58.88 tok/s standard / 175.76 tok/s MTP (4.06x vs Ollama).
+  - **Chunked Prefill**: 72,471 tok/s @ $B=32$, $S=8192$ using Tensor Core `mma.sync`.
+  - Detailed telemetry and hardware audit report: [`bare_metal_cuda_engine_benchmark_report.md`](file:///home/rishi/Desktop/tmp/optimise/benchmarks/bare_metal_cuda_engine_benchmark_report.md) & [`CAMPAIGN_9_SHARED_BOARD.md`](file:///home/rishi/Desktop/tmp/optimise/CAMPAIGN_9_SHARED_BOARD.md).
 - **Custom sm_89 Tensor Core & Micro-benchmarks**:
   - `bench_fused_gated_deltanet`: Fused SSM / DeltaNet recurrent state update kernel.
   - `bench_fused_gqa_gate_paged`: Flash-decoding styled fused Grouped Query Attention with paged KV-cache and FP8 dequantization.
@@ -26,6 +28,7 @@ High-performance, bare-metal CUDA inference engine and micro-benchmarking suite 
   - `bench_prefill_and_long_context`: Chunked prefill & long-context Flash-Decoding benchmark.
   - `bench_w4a16_dynamic_and_prefill`: Dynamic batch/seq-len W4A16 GEMM with stream-K tile decomposition.
 - **Repacking & Optimization Tools (`tools/`)**:
+  - `test_mtp_speculative.cu`: Multi-token prediction speculative verification test harness.
   - `test_b32_dual_hmma.cu`: Dual HMMA $M=32$ micro-tile execution test harness.
   - `test_agent3_fused_elementwise.cu`: Multi-operator elementwise fusion benchmark.
   - `test_l2_aliasing.cu`: Persistent L2 memory window aliasing and cache set-aside verification.

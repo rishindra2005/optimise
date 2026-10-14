@@ -176,11 +176,11 @@ void test_balanced_ssm() {
 }
 
 void test_gqa_b32_s8192() {
-    printf("[Test 4] fast_gqa_paged_gated_fp8_b32_kernel (B=32, S=8192, N_splits=16)...\n");
+    printf("[Test 4] fast_gqa_paged_gated_fp8_b32_kernel (B=32, S=8192, P=64, N_splits=16)...\n");
     int B = 32;
     int S = 8192;
-    int page_size = 16;
-    int max_pages = 512;
+    int page_size = 64;
+    int max_pages = 128;
     int tokens_per_split = 512;
     int N_splits = 16;
     int num_pages = B * max_pages;
@@ -270,13 +270,13 @@ void test_gqa_b32_s8192() {
 }
 
 void test_gqa_grouped_splitkv_b32_s8192() {
-    printf("[Test 5] fast_gqa_grouped_splitkv_fp8_kernel (B=32, S=8192, 4 KV Heads x G=4)...\n");
+    printf("[Test 5] fast_gqa_grouped_splitkv_fp8_kernel (B=32, S=8192, P=64, 4 Warps Cooperative)...\n");
     int B = 32;
     int S = 8192;
-    int page_size = 16;
-    int max_pages = 512;
+    int page_size = 64;
+    int max_pages = 128;
     int num_pages = B * max_pages;
-    int num_splits = 16;
+    int num_splits = 2; // Dynamic wave-balanced split for B=32 (cut merge traffic 8x)
 
     size_t q_bytes = (size_t)B * 16 * 256 * sizeof(__nv_bfloat16);
     size_t kv_pool_bytes = (size_t)num_pages * page_size * 4 * 256 * sizeof(__nv_fp8_e4m3);
