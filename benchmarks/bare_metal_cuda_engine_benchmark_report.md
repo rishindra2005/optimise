@@ -76,7 +76,11 @@ All kernels were strictly audited via NVCC 13.0 PTXAS (`nvcc -O3 -arch=sm_89 -Xp
 ### PTXAS Compilation Audit Table
 
 | Kernel Name | Target Arch | Regs / Thread | Shared Memory | Barriers | Constant Mem | Stack Frame | Spills (Store / Load) | Status |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`w4a16_gemm_mtp_quad_hmma_kernel<4>`** (Quad-M GEMM) | `sm_89` | **102** | **26,624 B (26.0 KB)** | 1 | 424 B | **0 B** | **0 B / 0 B** | **PASSED** |
+| **`w4a16_gemm_mtp_quad_hmma_kernel<2>`** (Dual-M GEMM) | `sm_89` | **85** | **17,408 B (17.0 KB)** | 1 | 424 B | **0 B** | **0 B / 0 B** | **PASSED** |
+| **`w4a16_gemm_mtp_quad_hmma_kernel<1>`** (Single-M GEMM)| `sm_89` | **79** | **12,800 B (12.5 KB)** | 1 | 424 B | **0 B** | **0 B / 0 B** | **PASSED** |
+| **`w4a16_lm_head_quad_tile_argmax_kernel<64>`** (M=64 LM Head) | `sm_89` | **98** | **31,232 B (30.5 KB)** | 1 | 408 B | **0 B** | **0 B / 0 B** | **PASSED** |
+| **`fused_splitk2_residual_rmsnorm_kernel`** (Zero-Memset Down GEMM Red) | `sm_89` | **69** | **16 B** | 1 | 396 B | **0 B** | **0 B / 0 B** | **PASSED** |
 | **`w4a16_mtp_draft_head_kernel`** (MTP Draft) | `sm_89` | **22** | **16,384 B (16.0 KB)** | 1 | 388 B | **0 B** | **0 B / 0 B** | **PASSED** |
 | **`mtp_pack_verification_batch_kernel`** (MTP Pack) | `sm_89` | **16** | **0 B** | 0 | 384 B | **0 B** | **0 B / 0 B** | **PASSED** |
 | **`fused_gated_deltanet_mtp_verify_kernel`** (MTP SSM) | `sm_89` | **56** | **1,540 B (1.5 KB)** | 1 | 424 B | **0 B** | **0 B / 0 B** | **PASSED** |

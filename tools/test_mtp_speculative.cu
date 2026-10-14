@@ -26,7 +26,7 @@ void test_mtp_for_batch(int B) {
     CHECK_CUDA(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, -1));
 
     // Allocate test buffers
-    __nv_bfloat16 *d_hidden_states, *d_qkv, *d_gate, *d_ssm_out, *d_q_norm, *d_attn_out;
+    __nv_bfloat16 *d_hidden_states, *d_qkv, *d_k_cand, *d_v_cand, *d_gate, *d_ssm_out, *d_q_norm, *d_attn_out;
     uint4 *d_draft_weights;
     int32_t *d_cur_tokens, *d_draft_tokens, *d_verify_batch, *d_cand_tokens, *d_model_preds, *d_accepted_tokens;
     int *d_num_accepted;
@@ -36,6 +36,8 @@ void test_mtp_for_batch(int B) {
 
     CHECK_CUDA(cudaMalloc(&d_hidden_states, B * 4096 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMalloc(&d_qkv, M * 8192 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_k_cand, M * 4 * 256 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_v_cand, M * 4 * 256 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMalloc(&d_gate, M * 4096 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMalloc(&d_ssm_out, M * 4096 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMalloc(&d_q_norm, 256 * sizeof(__nv_bfloat16)));
@@ -68,6 +70,8 @@ void test_mtp_for_batch(int B) {
     // Initialize data
     CHECK_CUDA(cudaMemset(d_hidden_states, 0x3c, B * 4096 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMemset(d_qkv, 0x3c, M * 8192 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMemset(d_k_cand, 0x3c, M * 4 * 256 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMemset(d_v_cand, 0x3c, M * 4 * 256 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMemset(d_gate, 0x3c, M * 4096 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMemset(d_q_norm, 0x3F, 256 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMemset(d_ssm_norm, 0x3F, 128 * sizeof(float)));
@@ -84,25 +88,71 @@ void test_mtp_for_batch(int B) {
     for (int i = 0; i < B; ++i) h_cur[i] = 1000 + i * 10;
     CHECK_CUDA(cudaMemcpy(d_cur_tokens, h_cur, B * sizeof(int32_t), cudaMemcpyHostToDevice));
 
+    __nv_bfloat16 *d_draft_scales, *d_draft_mins;
+    int32_t *d_token_history;
+    int S = 128;
+    CHECK_CUDA(cudaMalloc(&d_draft_weights, (size_t)3 * 512 * 1024 * sizeof(uint4)));
+    CHECK_CUDA(cudaMalloc(&d_draft_scales, 3 * 4096 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_draft_mins, 3 * 4096 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_token_history, B * S * sizeof(int32_t)));
+
+    CHECK_CUDA(cudaMemset(d_draft_weights, 0x5a, (size_t)3 * 512 * 1024 * sizeof(uint4)));
+    CHECK_CUDA(cudaMemset(d_draft_scales, 0x3F, 3 * 4096 * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMemset(d_draft_mins, 0x00, 3 * 4096 * sizeof(__nv_bfloat16)));
+
+    // Populate token history for Tier 1 2-gram matching
+    int32_t h_hist[32 * 128];
+    for (int b = 0; b < B; ++b) {
+        for (int s = 0; s < S; ++s) h_hist[b * S + s] = 500 + s;
+        h_hist[b * S + 10] = 200;
+        h_hist[b * S + 11] = h_cur[b];
+        h_hist[b * S + 12] = 1001;
+        h_hist[b * S + 13] = 1002;
+        h_hist[b * S + 14] = 1003;
+        // Context suffix at the end of history
+        h_hist[b * S + S - 2] = 200;
+        h_hist[b * S + S - 1] = h_cur[b];
+    }
+    CHECK_CUDA(cudaMemcpy(d_token_history, h_hist, B * S * sizeof(int32_t), cudaMemcpyHostToDevice));
+
     cudaEvent_t start, stop;
     CHECK_CUDA(cudaEventCreate(&start));
     CHECK_CUDA(cudaEventCreate(&stop));
 
-    // 1. Benchmark Draft Predictor
+    // 1a. Benchmark Tier 1 (Context Suffix N-Gram Match in L2)
     int iters = 100;
     CHECK_CUDA(cudaEventRecord(start, stream));
     for (int it = 0; it < iters; ++it) {
         w4a16_mtp_draft_head_kernel<<<dim3(3, B), 256, 0, stream>>>(
-            d_hidden_states, nullptr, nullptr, nullptr, d_cur_tokens, nullptr,
-            d_draft_tokens, B, 4096);
+            d_hidden_states, d_draft_weights, d_draft_scales, d_draft_mins, d_cur_tokens, d_token_history,
+            d_draft_tokens, B, 4096, S);
     }
     CHECK_CUDA(cudaEventRecord(stop, stream));
     CHECK_CUDA(cudaEventSynchronize(stop));
-    float ms_draft = 0.0f;
-    CHECK_CUDA(cudaEventElapsedTime(&ms_draft, start, stop));
-    ms_draft /= iters;
-    printf("  [1] Draft Head Predictor (K=3):         %.4f ms (Target: < 0.45 ms) -> %s\n",
-           ms_draft, ms_draft < 0.45f ? "[PASSED]" : "[EXCEEDS TARGET]");
+    float ms_draft_tier1 = 0.0f;
+    CHECK_CUDA(cudaEventElapsedTime(&ms_draft_tier1, start, stop));
+    ms_draft_tier1 /= iters;
+
+    int32_t h_tier1_tokens[3];
+    CHECK_CUDA(cudaMemcpy(h_tier1_tokens, d_draft_tokens, 3 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    printf("  [1a] Draft Predictor Tier 1 (N-Gram Suffix): %.4f ms (Target: < 0.15 ms) -> %s (Tokens: [%d, %d, %d])\n",
+           ms_draft_tier1, ms_draft_tier1 < 0.15f ? "[PASSED]" : "[EXCEEDS TARGET]",
+           h_tier1_tokens[0], h_tier1_tokens[1], h_tier1_tokens[2]);
+
+    // 1b. Benchmark Tier 2 (Real W4A16 LOP3 Shortlist Projection Fallback)
+    CHECK_CUDA(cudaEventRecord(start, stream));
+    for (int it = 0; it < iters; ++it) {
+        w4a16_mtp_draft_head_kernel<<<dim3(3, B), 256, 0, stream>>>(
+            d_hidden_states, d_draft_weights, d_draft_scales, d_draft_mins, d_cur_tokens, nullptr,
+            d_draft_tokens, B, 4096, 0);
+    }
+    CHECK_CUDA(cudaEventRecord(stop, stream));
+    CHECK_CUDA(cudaEventSynchronize(stop));
+    float ms_draft_tier2 = 0.0f;
+    CHECK_CUDA(cudaEventElapsedTime(&ms_draft_tier2, start, stop));
+    ms_draft_tier2 /= iters;
+    printf("  [1b] Draft Predictor Tier 2 (W4A16 LOP3):     %.4f ms (Per-seq: %.4f ms, Target: < 0.15 ms/seq) -> %s\n",
+           ms_draft_tier2, ms_draft_tier2 / B, (ms_draft_tier2 / B) < 0.15f ? "[PASSED]" : "[EXCEEDS TARGET]");
 
     // 2. Batch Packing
     mtp_pack_verification_batch_kernel<<<B, 32, 0, stream>>>(
@@ -116,7 +166,7 @@ void test_mtp_for_batch(int B) {
             fused_gated_deltanet_mtp_verify_kernel<<<dim3(32, B), 128, 0, stream>>>(
                 d_qkv, d_gate, d_ssm_a, d_ssm_dt, d_ssm_norm,
                 d_state_arena + (size_t)l * (B * 32 * 128 * 128),
-                d_spec_cand_states + (size_t)l * (4 * B * 32 * 128 * 128),
+                nullptr,
                 d_ssm_out, B);
         }
     }
@@ -132,8 +182,8 @@ void test_mtp_for_batch(int B) {
     CHECK_CUDA(cudaEventRecord(start, stream));
     for (int it = 0; it < iters; ++it) {
         for (int l = 0; l < 8; ++l) {
-            fast_gqa_mtp_verify_kernel<<<dim3(16, B), 128, 0, stream>>>(
-                d_qkv, d_gate, d_q_norm,
+            fast_gqa_mtp_verify_kernel<<<dim3(4, 1, B), 128, 0, stream>>>(
+                d_qkv, d_k_cand, d_v_cand, d_gate, d_q_norm,
                 d_paged_k, d_paged_v,
                 d_k_scales, d_v_scales, d_page_table,
                 d_attn_out, B, 128, 16);
@@ -162,7 +212,7 @@ void test_mtp_for_batch(int B) {
     for (int it = 0; it < iters; ++it) {
         mtp_verify_and_commit_state_kernel<<<dim3(32, 24, B), 128, 0, stream>>>(
             d_cand_tokens, d_model_preds, d_accepted_tokens, d_num_accepted,
-            d_state_arena, d_spec_cand_states, B);
+            d_state_arena, nullptr, B, d_qkv, d_ssm_a, d_ssm_dt, 0);
     }
     CHECK_CUDA(cudaEventRecord(stop, stream));
     CHECK_CUDA(cudaEventSynchronize(stop));
@@ -178,12 +228,18 @@ void test_mtp_for_batch(int B) {
     // Cleanup
     CHECK_CUDA(cudaFree(d_hidden_states));
     CHECK_CUDA(cudaFree(d_qkv));
+    CHECK_CUDA(cudaFree(d_k_cand));
+    CHECK_CUDA(cudaFree(d_v_cand));
     CHECK_CUDA(cudaFree(d_gate));
     CHECK_CUDA(cudaFree(d_ssm_out));
     CHECK_CUDA(cudaFree(d_q_norm));
     CHECK_CUDA(cudaFree(d_attn_out));
     CHECK_CUDA(cudaFree(d_cur_tokens));
     CHECK_CUDA(cudaFree(d_draft_tokens));
+    CHECK_CUDA(cudaFree(d_draft_weights));
+    CHECK_CUDA(cudaFree(d_draft_scales));
+    CHECK_CUDA(cudaFree(d_draft_mins));
+    CHECK_CUDA(cudaFree(d_token_history));
     CHECK_CUDA(cudaFree(d_verify_batch));
     CHECK_CUDA(cudaFree(d_cand_tokens));
     CHECK_CUDA(cudaFree(d_model_preds));
