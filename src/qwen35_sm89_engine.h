@@ -31,6 +31,13 @@ void qwen35_engine_decode_step(
     const int32_t* h_token_ids,
     float* h_logits);
 
+// Decode step with winning token IDs output (Campaign 11)
+void qwen35_engine_decode_step_with_tokens(
+    void* handle,
+    const int32_t* h_token_ids,
+    float* h_logits,
+    int32_t* h_token_ids_out);
+
 // Benchmarking step: runs captured cudaGraphExec_t directly on GPU
 float qwen35_engine_benchmark_graph(void* handle, int num_steps);
 
@@ -49,6 +56,14 @@ int qwen35_forward_mtp_verify_step(
     const int32_t* h_token_ids,
     int32_t* h_accepted_tokens,
     int* h_num_accepted);
+
+// Campaign 11: Speculative MTP K=3 Verification API with external draft tokens
+int qwen35_forward_mtp_verify_step_with_draft(
+    void* handle,
+    const int32_t* h_token_ids,
+    int32_t* h_accepted_tokens,
+    int* h_num_accepted,
+    const int32_t* h_draft_tokens);
 
 float qwen35_engine_benchmark_mtp_verify(
     void* handle,

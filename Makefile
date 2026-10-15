@@ -26,8 +26,8 @@ benchmarks/%: benchmarks/%.cu
 
 tools: $(TOOL_BINS)
 
-tools/%: tools/%.cu
-	$(NVCC) $(NVCC_FLAGS) $< -o $@
+tools/%: tools/%.cu $(ENGINE_LIB)
+	$(NVCC) $(NVCC_FLAGS) $< -Lsrc -lqwen35_sm89 -Xlinker -rpath,\$$ORIGIN/../src -o $@
 
 clean:
 	rm -f $(ENGINE_LIB) $(BENCHMARK_BINS) $(TOOL_BINS)

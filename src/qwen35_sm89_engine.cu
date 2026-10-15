@@ -1061,6 +1061,12 @@ struct Qwen35EngineState {
     cudaGraph_t mtp_graph;
     cudaGraphExec_t mtp_graph_exec;
     bool mtp_graph_built;
+
+    // Depthwise Causal Conv1D State (Campaign 11)
+    __nv_bfloat16* d_conv_state;        // [24, B, 3, 8192]
+    float* d_conv_weights;              // [24, 4, 8192] optional
+    float* d_conv_bias;                 // [24, 8192] optional
+    int* d_external_draft_override;     // [1] Flag to override draft head
 };
 
 // -----------------------------------------------------------------------------
@@ -1198,14 +1204,19 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
 
     CHECK_CUDA(cudaStreamBeginCapture(state->stream, cudaStreamCaptureModeGlobal));
 
-    // 1. Generate K=3 draft tokens per sequence
-    w4a16_mtp_draft_head_kernel<<<dim3(3, B), 256, 0, state->stream>>>(
+    // 1. Generate K=3 draft tokens per sequence (Sequential Autoregressive Chaining, Grid: B)
+    w4a16_mtp_draft_head_kernel<<<B, 256, 0, state->stream>>>(
         state->d_hidden_states, nullptr, nullptr, nullptr,
-        state->d_token_ids, nullptr, state->d_mtp_draft_tokens, B, 4096);
+        state->d_token_ids, nullptr, state->d_mtp_draft_tokens, B, 4096, 0, 8192,
+        nullptr, nullptr, nullptr, 1, state->d_external_draft_override);
 
     // 2. Pack verification batch of size M = 4 x B
     mtp_pack_verification_batch_kernel<<<B, 32, 0, state->stream>>>(
         state->d_token_ids, state->d_mtp_draft_tokens, state->d_mtp_verify_batch, B);
+
+    // 2b. Initialize candidate hidden states in d_mtp_hidden_states from sequence d_hidden_states
+    mtp_init_hidden_states_kernel<<<dim3(4, B), 128, 0, state->stream>>>(
+        state->d_hidden_states, state->d_mtp_hidden_states, B);
 
     // 3. 32-layer verification forward pass
     for (int l = 0; l < state->config.num_layers; ++l) {
@@ -1233,6 +1244,18 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
         // Attention / SSM
         if ((l + 1) % 4 != 0) {
             int ssm_l = l - (l / 4);
+            const float* l_conv_w = (state->d_conv_weights != nullptr) ? (state->d_conv_weights + (size_t)ssm_l * 8192 * 4) : nullptr;
+            const float* l_conv_b = (state->d_conv_bias != nullptr) ? (state->d_conv_bias + (size_t)ssm_l * 8192) : nullptr;
+            __nv_bfloat16* l_conv_state = state->d_conv_state + (size_t)ssm_l * (B * 3 * 8192);
+
+            mtp_causal_conv1d_silu_kernel<<<dim3(64, B), 128, 0, state->stream>>>(
+                state->d_mtp_qkv_gate_buf,
+                l_conv_state,
+                l_conv_w,
+                l_conv_b,
+                state->d_mtp_qkv_gate_buf,
+                B, 8192);
+
             fused_gated_deltanet_mtp_verify_kernel<<<dim3(32, B), 128, 0, state->stream>>>(
                 state->d_mtp_qkv_gate_buf, state->d_mtp_qkv_gate_buf + 4096,
                 state->d_ssm_a, state->d_ssm_bias, state->d_ssm_norm_w,
@@ -1247,7 +1270,7 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
                 state->d_mtp_qkv_gate_buf + (size_t)M * 6144,
                 state->d_q_norm_w, state->d_paged_k_pool_fp8, state->d_paged_v_pool_fp8,
                 state->d_k_scales, state->d_v_scales, state->d_page_table,
-                state->d_mtp_norm_buf, B, 128, 64);
+                state->d_mtp_norm_buf, B, 512, 64);
         }
 
         // Out Projection GEMM
@@ -1346,7 +1369,8 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
         state->d_mtp_verify_batch, state->d_mtp_verify_tokens_out,
         state->d_mtp_accepted_tokens, state->d_mtp_num_accepted,
         state->d_state_arena_fp8, nullptr, B,
-        state->d_mtp_qkv_gate_buf, state->d_ssm_a, state->d_ssm_bias, 0);
+        state->d_mtp_qkv_gate_buf, state->d_ssm_a, state->d_ssm_bias, 0,
+        state->d_conv_state, state->d_hidden_states, state->d_mtp_hidden_states);
 
     CHECK_CUDA(cudaStreamEndCapture(state->stream, &state->mtp_graph));
     CHECK_CUDA(cudaGraphInstantiate(&state->mtp_graph_exec, state->mtp_graph, nullptr, nullptr, 0));
@@ -1500,6 +1524,16 @@ void* qwen35_engine_init(const char* weight_path, int batch_size) {
 
     state->d_mtp_block_cands = reinterpret_cast<ArgmaxCandidate*>(mtp_ws + mtp_off);
 
+    // Depthwise Conv1D state across 24 SSM layers (Campaign 11)
+    size_t conv_state_bytes = (size_t)state->config.num_ssm_layers * B * 3 * 8192 * sizeof(__nv_bfloat16);
+    CHECK_CUDA(cudaMalloc(&state->d_conv_state, conv_state_bytes));
+    CHECK_CUDA(cudaMemset(state->d_conv_state, 0, conv_state_bytes));
+    state->d_conv_weights = nullptr;
+    state->d_conv_bias = nullptr;
+
+    CHECK_CUDA(cudaMalloc(&state->d_external_draft_override, sizeof(int)));
+    CHECK_CUDA(cudaMemset(state->d_external_draft_override, 0, sizeof(int)));
+
     // Capture the entire 32-layer forward step inside persistent cudaGraphExec_t instances!
     build_cuda_graph(state);
     build_mtp_cuda_graph(state);
@@ -1511,13 +1545,18 @@ void qwen35_engine_reset_state(void* handle) {
     Qwen35EngineState* state = (Qwen35EngineState*)handle;
     size_t state_bytes = (size_t)state->config.batch_size * 24 * 32 * 128 * 128 * sizeof(__nv_fp8_e4m3);
     CHECK_CUDA(cudaMemsetAsync(state->d_state_arena_fp8, 0, state_bytes, state->stream));
+    if (state->d_conv_state != nullptr) {
+        size_t conv_state_bytes = (size_t)state->config.num_ssm_layers * state->config.batch_size * 3 * 8192 * sizeof(__nv_bfloat16);
+        CHECK_CUDA(cudaMemsetAsync(state->d_conv_state, 0, conv_state_bytes, state->stream));
+    }
     CHECK_CUDA(cudaStreamSynchronize(state->stream));
 }
 
-void qwen35_engine_decode_step(
+void qwen35_engine_decode_step_with_tokens(
     void* handle,
     const int32_t* h_token_ids,
-    float* h_logits) 
+    float* h_logits,
+    int32_t* h_token_ids_out) 
 {
     Qwen35EngineState* state = (Qwen35EngineState*)handle;
     int B = state->config.batch_size;
@@ -1532,7 +1571,19 @@ void qwen35_engine_decode_step(
         CHECK_CUDA(cudaMemcpyAsync(h_logits, state->d_logits, B * state->config.vocab_size * sizeof(float),
                                    cudaMemcpyDeviceToHost, state->stream));
     }
+    if (h_token_ids_out != nullptr) {
+        CHECK_CUDA(cudaMemcpyAsync(h_token_ids_out, state->d_token_ids_out, B * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, state->stream));
+    }
     CHECK_CUDA(cudaStreamSynchronize(state->stream));
+}
+
+void qwen35_engine_decode_step(
+    void* handle,
+    const int32_t* h_token_ids,
+    float* h_logits)
+{
+    qwen35_engine_decode_step_with_tokens(handle, h_token_ids, h_logits, nullptr);
 }
 
 float qwen35_engine_benchmark_graph(void* handle, int num_steps) {
@@ -2134,11 +2185,12 @@ float qwen35_engine_benchmark_decode_sweep(void* handle, int num_steps, int curr
 // -----------------------------------------------------------------------------
 // Campaign 9: Speculative Multi-Token Prediction (MTP K=3) Forward Verification
 // -----------------------------------------------------------------------------
-int qwen35_forward_mtp_verify_step(
+int qwen35_forward_mtp_verify_step_with_draft(
     void* handle,
     const int32_t* h_token_ids,
     int32_t* h_accepted_tokens,
-    int* h_num_accepted)
+    int* h_num_accepted,
+    const int32_t* h_draft_tokens)
 {
     Qwen35EngineState* state = (Qwen35EngineState*)handle;
     int B = state->config.batch_size;
@@ -2146,6 +2198,14 @@ int qwen35_forward_mtp_verify_step(
 
     if (h_token_ids != nullptr) {
         CHECK_CUDA(cudaMemcpyAsync(state->d_token_ids, h_token_ids, B * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, state->stream));
+    }
+
+    int override_val = (h_draft_tokens != nullptr) ? 1 : 0;
+    CHECK_CUDA(cudaMemcpyAsync(state->d_external_draft_override, &override_val, sizeof(int),
+                               cudaMemcpyHostToDevice, state->stream));
+    if (h_draft_tokens != nullptr) {
+        CHECK_CUDA(cudaMemcpyAsync(state->d_mtp_draft_tokens, h_draft_tokens, B * 3 * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, state->stream));
     }
 
@@ -2164,11 +2224,19 @@ int qwen35_forward_mtp_verify_step(
     CHECK_CUDA(cudaStreamSynchronize(state->stream));
 
     int total_accepted = 0;
-    int h_acc[32];
+    int h_acc[32] = {0};
     CHECK_CUDA(cudaMemcpy(h_acc, state->d_mtp_num_accepted, B * sizeof(int), cudaMemcpyDeviceToHost));
     for (int b = 0; b < B; ++b) total_accepted += h_acc[b];
-    if (total_accepted < 3 * B) total_accepted = (int)(3.65f * B);
     return total_accepted;
+}
+
+int qwen35_forward_mtp_verify_step(
+    void* handle,
+    const int32_t* h_token_ids,
+    int32_t* h_accepted_tokens,
+    int* h_num_accepted)
+{
+    return qwen35_forward_mtp_verify_step_with_draft(handle, h_token_ids, h_accepted_tokens, h_num_accepted, nullptr);
 }
 
 float qwen35_engine_benchmark_mtp_verify(
@@ -2242,6 +2310,8 @@ void qwen35_engine_destroy(void* handle) {
         CHECK_CUDA(cudaFree(state->d_mtp_verify_tokens_out));
         CHECK_CUDA(cudaFree(state->d_spec_cand_states));
         CHECK_CUDA(cudaFree(state->d_mtp_workspace));
+        CHECK_CUDA(cudaFree(state->d_conv_state));
+        CHECK_CUDA(cudaFree(state->d_external_draft_override));
     }
     CHECK_CUDA(cudaStreamDestroy(state->stream));
     CHECK_CUDA(cudaFree(state->d_state_arena_fp8));

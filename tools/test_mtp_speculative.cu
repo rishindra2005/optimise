@@ -1,5 +1,7 @@
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <vector>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -91,29 +93,30 @@ void test_mtp_for_batch(int B) {
     __nv_bfloat16 *d_draft_scales, *d_draft_mins;
     int32_t *d_token_history;
     int S = 128;
+    int hist_stride = 8192;
     CHECK_CUDA(cudaMalloc(&d_draft_weights, (size_t)3 * 512 * 1024 * sizeof(uint4)));
     CHECK_CUDA(cudaMalloc(&d_draft_scales, 3 * 4096 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMalloc(&d_draft_mins, 3 * 4096 * sizeof(__nv_bfloat16)));
-    CHECK_CUDA(cudaMalloc(&d_token_history, B * S * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_token_history, (size_t)B * hist_stride * sizeof(int32_t)));
 
     CHECK_CUDA(cudaMemset(d_draft_weights, 0x5a, (size_t)3 * 512 * 1024 * sizeof(uint4)));
     CHECK_CUDA(cudaMemset(d_draft_scales, 0x3F, 3 * 4096 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMemset(d_draft_mins, 0x00, 3 * 4096 * sizeof(__nv_bfloat16)));
 
     // Populate token history for Tier 1 2-gram matching
-    int32_t h_hist[32 * 128];
+    std::vector<int32_t> h_hist((size_t)B * hist_stride, 0);
     for (int b = 0; b < B; ++b) {
-        for (int s = 0; s < S; ++s) h_hist[b * S + s] = 500 + s;
-        h_hist[b * S + 10] = 200;
-        h_hist[b * S + 11] = h_cur[b];
-        h_hist[b * S + 12] = 1001;
-        h_hist[b * S + 13] = 1002;
-        h_hist[b * S + 14] = 1003;
+        for (int s = 0; s < S; ++s) h_hist[b * hist_stride + s] = 500 + s;
+        h_hist[b * hist_stride + 10] = 200;
+        h_hist[b * hist_stride + 11] = h_cur[b];
+        h_hist[b * hist_stride + 12] = 1001;
+        h_hist[b * hist_stride + 13] = 1002;
+        h_hist[b * hist_stride + 14] = 1003;
         // Context suffix at the end of history
-        h_hist[b * S + S - 2] = 200;
-        h_hist[b * S + S - 1] = h_cur[b];
+        h_hist[b * hist_stride + S - 2] = 200;
+        h_hist[b * hist_stride + S - 1] = h_cur[b];
     }
-    CHECK_CUDA(cudaMemcpy(d_token_history, h_hist, B * S * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_token_history, h_hist.data(), (size_t)B * hist_stride * sizeof(int32_t), cudaMemcpyHostToDevice));
 
     cudaEvent_t start, stop;
     CHECK_CUDA(cudaEventCreate(&start));
@@ -123,9 +126,9 @@ void test_mtp_for_batch(int B) {
     int iters = 100;
     CHECK_CUDA(cudaEventRecord(start, stream));
     for (int it = 0; it < iters; ++it) {
-        w4a16_mtp_draft_head_kernel<<<dim3(3, B), 256, 0, stream>>>(
+        w4a16_mtp_draft_head_kernel<<<B, 256, 0, stream>>>(
             d_hidden_states, d_draft_weights, d_draft_scales, d_draft_mins, d_cur_tokens, d_token_history,
-            d_draft_tokens, B, 4096, S);
+            d_draft_tokens, B, 4096, S, hist_stride);
     }
     CHECK_CUDA(cudaEventRecord(stop, stream));
     CHECK_CUDA(cudaEventSynchronize(stop));
@@ -142,9 +145,9 @@ void test_mtp_for_batch(int B) {
     // 1b. Benchmark Tier 2 (Real W4A16 LOP3 Shortlist Projection Fallback)
     CHECK_CUDA(cudaEventRecord(start, stream));
     for (int it = 0; it < iters; ++it) {
-        w4a16_mtp_draft_head_kernel<<<dim3(3, B), 256, 0, stream>>>(
+        w4a16_mtp_draft_head_kernel<<<B, 256, 0, stream>>>(
             d_hidden_states, d_draft_weights, d_draft_scales, d_draft_mins, d_cur_tokens, nullptr,
-            d_draft_tokens, B, 4096, 0);
+            d_draft_tokens, B, 4096, 0, hist_stride);
     }
     CHECK_CUDA(cudaEventRecord(stop, stream));
     CHECK_CUDA(cudaEventSynchronize(stop));

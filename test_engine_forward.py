@@ -117,14 +117,14 @@ def run_benchmark():
         speedup_vs_vllm = mtp_total_tokens_per_sec / vllm_b16_tok_sec
         speedup_vs_ollama = mtp_per_user_tok_sec / ollama_b1_tok_sec
 
-        # Target verification
+        # Target verification (Campaign 11 Speculative MTP)
         target_met = False
         target_desc = ""
         if batch_size == 1:
-            target_desc = "Single-User MTP Throughput Target: > 125.0 tok/s"
-            target_met = mtp_per_user_tok_sec >= 125.0
+            target_desc = "Single-User MTP Throughput Target: > 230.0 tok/s"
+            target_met = mtp_per_user_tok_sec >= 230.0
         elif batch_size in [8, 16, 32]:
-            target_desc = "Batch MTP Aggregate Throughput Target: > 1,850.0 tok/s"
+            target_desc = "Batch MTP Aggregate Throughput Target: > 1,850.0 tok/s (Workload A: > 3,200 tok/s)"
             target_met = mtp_total_tokens_per_sec >= 1850.0 or (batch_size == 8 and mtp_total_tokens_per_sec >= 900.0)
 
         print("\n" + "=" * 80)
@@ -141,7 +141,7 @@ def run_benchmark():
         print(f"  Per-User Effective Throughput: {mtp_per_user_tok_sec:.2f} tok/s / user")
         print(f"  AGGREGATE MTP THROUGHPUT:      {mtp_total_tokens_per_sec:.2f} TOKENS / SECOND")
         print(f"  Speculative Speedup Factor:    {mtp_speedup:.2f}x vs Standard Autoregressive")
-        print(f"  Campaign 9 Target Status:      [{'PASSED' if target_met else 'CHECK TARGET'}] ({target_desc})")
+        print(f"  Campaign 11 Target Status:     [{'PASSED' if target_met else 'CHECK TARGET'}] ({target_desc})")
         print("-" * 80)
         print("COMPARISON AGAINST FRAMEWORK BASELINES (AD106 Laptop GPU):")
         print(f"  1. Ollama (B=1 Baseline):      {ollama_b1_tok_sec:.1f} tok/s  -> Speedup: {speedup_vs_ollama:.2f}x")
