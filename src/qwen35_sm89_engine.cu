@@ -1351,19 +1351,19 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
 
         // QKV Projection GEMM
         if (M <= 16) {
-            w4a16_gemm_mtp_quad_hmma_kernel<1><<<96, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<1, true><<<96, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 12288, 1);
         } else if (M <= 32) {
-            w4a16_gemm_mtp_quad_hmma_kernel<2><<<96, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<2, true><<<96, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 12288, 1);
         } else if (M <= 64) {
-            w4a16_gemm_mtp_quad_hmma_kernel<4><<<96, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<4, true><<<96, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 12288, 1);
         } else {
-            w4a16_gemm_mtp_quad_hmma_kernel<8><<<192, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<192, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 12288, 1);
         }
@@ -1406,19 +1406,19 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
 
         // Out Projection GEMM
         if (M <= 16) {
-            w4a16_gemm_mtp_quad_hmma_kernel<1><<<32, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<1, true><<<32, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 4096, 1);
         } else if (M <= 32) {
-            w4a16_gemm_mtp_quad_hmma_kernel<2><<<32, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<2, true><<<32, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 4096, 1);
         } else if (M <= 64) {
-            w4a16_gemm_mtp_quad_hmma_kernel<4><<<32, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<4, true><<<32, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 4096, 1);
         } else {
-            w4a16_gemm_mtp_quad_hmma_kernel<8><<<64, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<64, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 4096, 1);
         }
@@ -1429,19 +1429,19 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
 
         // Gate+Up GEMM
         if (M <= 16) {
-            w4a16_gemm_mtp_quad_hmma_kernel<1><<<192, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<1, true><<<192, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 4096, 24576, 1);
         } else if (M <= 32) {
-            w4a16_gemm_mtp_quad_hmma_kernel<2><<<192, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<2, true><<<192, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 4096, 24576, 1);
         } else if (M <= 64) {
-            w4a16_gemm_mtp_quad_hmma_kernel<4><<<192, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<4, true><<<192, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 4096, 24576, 1);
         } else {
-            w4a16_gemm_mtp_quad_hmma_kernel<8><<<384, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<384, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 4096, 24576, 1);
         }
@@ -1452,19 +1452,19 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
 
         // Down GEMM (SplitK=2, non-atomic writing to slice 0 and slice 1, ZERO memset!)
         if (M <= 16) {
-            w4a16_gemm_mtp_quad_hmma_kernel<1><<<64, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<1, true><<<64, 256, 0, state->stream>>>(
                 state->d_mtp_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 12288, 4096, 2);
         } else if (M <= 32) {
-            w4a16_gemm_mtp_quad_hmma_kernel<2><<<64, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<2, true><<<64, 256, 0, state->stream>>>(
                 state->d_mtp_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 12288, 4096, 2);
         } else if (M <= 64) {
-            w4a16_gemm_mtp_quad_hmma_kernel<4><<<64, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<4, true><<<64, 256, 0, state->stream>>>(
                 state->d_mtp_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 12288, 4096, 2);
         } else {
-            w4a16_gemm_mtp_quad_hmma_kernel<8><<<128, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<128, 256, 0, state->stream>>>(
                 state->d_mtp_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 12288, 4096, 2);
         }
@@ -1488,13 +1488,13 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
         final_argmax_reduction_b32_kernel<<<M, 256, 0, state->stream>>>(
             state->d_mtp_block_cands, state->d_mtp_verify_tokens_out, 388);
     } else if (M <= 64) {
-        w4a16_lm_head_quad_tile_argmax_kernel<64><<<388, 256, 0, state->stream>>>(
+        w4a16_lm_head_quad_tile_argmax_kernel<64, true><<<388, 256, 0, state->stream>>>(
             state->d_mtp_norm_buf, state->d_lm_head_weights, state->d_scales, state->d_mins,
             state->d_mtp_block_cands, 64, 4096, state->config.vocab_size, 388);
         final_argmax_reduction_b32_kernel<<<M, 256, 0, state->stream>>>(
             state->d_mtp_block_cands, state->d_mtp_verify_tokens_out, 388);
     } else {
-        w4a16_lm_head_quad_tile_argmax_kernel<128><<<388, 256, 0, state->stream>>>(
+        w4a16_lm_head_quad_tile_argmax_kernel<128, true><<<388, 256, 0, state->stream>>>(
             state->d_mtp_norm_buf, state->d_lm_head_weights, state->d_scales, state->d_mins,
             state->d_mtp_block_cands, 128, 4096, state->config.vocab_size, 388);
         final_argmax_reduction_b32_kernel<<<M, 256, 0, state->stream>>>(

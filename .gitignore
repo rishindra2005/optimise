@@ -54,3 +54,4 @@ tools/*
 *.swo
 *~
 .DS_Store
+scratch/

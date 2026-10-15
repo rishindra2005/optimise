@@ -88,7 +88,7 @@ int main() {
 
     float t_qkv = bench("2. 32x QKV GEMM (M=64, N=12288)", 20, [&]() {
         for (int l = 0; l < 32; ++l) {
-            w4a16_gemm_mtp_quad_hmma_kernel<4><<<192, 256, 0, stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<4, true><<<192, 256, 0, stream>>>(
                 d_norm, d_W, nullptr, nullptr, nullptr, d_qkv, nullptr, M, 4096, 12288, 1);
         }
     });
@@ -120,14 +120,14 @@ int main() {
 
     float t_out = bench("4. 32x Out GEMM (M=64, N=4096)", 20, [&]() {
         for (int l = 0; l < 32; ++l) {
-            w4a16_gemm_mtp_quad_hmma_kernel<4><<<64, 256, 0, stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<4, true><<<64, 256, 0, stream>>>(
                 d_norm, d_W, nullptr, nullptr, nullptr, d_qkv, nullptr, M, 4096, 4096, 1);
         }
     });
 
     float t_gateup = bench("5. 32x Gate+Up GEMM (M=64, N=24576)", 20, [&]() {
         for (int l = 0; l < 32; ++l) {
-            w4a16_gemm_mtp_quad_hmma_kernel<4><<<384, 256, 0, stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<4, true><<<384, 256, 0, stream>>>(
                 d_norm, d_W, nullptr, nullptr, d_gemm_accum, nullptr, nullptr, M, 4096, 24576, 1);
         }
     });
@@ -141,13 +141,13 @@ int main() {
 
     float t_down = bench("7. 32x Down GEMM (M=64, SplitK=2)", 20, [&]() {
         for (int l = 0; l < 32; ++l) {
-            w4a16_gemm_mtp_quad_hmma_kernel<4><<<128, 256, 0, stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<4, true><<<128, 256, 0, stream>>>(
                 d_mlp_inter, d_W, nullptr, nullptr, d_gemm_accum, nullptr, nullptr, M, 12288, 4096, 2);
         }
     });
 
     float t_lm_head = bench("8. 1x LM Head Argmax (M=64, N=248320)", 20, [&]() {
-        w4a16_lm_head_quad_tile_argmax_kernel<64><<<388, 256, 0, stream>>>(
+        w4a16_lm_head_quad_tile_argmax_kernel<64, true><<<388, 256, 0, stream>>>(
             d_norm, d_W, nullptr, nullptr, d_cands, 64, 4096, vocab_size, 388);
         final_argmax_reduction_b32_kernel<<<64, 256, 0, stream>>>(
             d_cands, d_tokens, 388);
