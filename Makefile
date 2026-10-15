@@ -5,7 +5,7 @@ NVCC_FLAGS ?= -O3 -arch=$(CUDA_ARCH) -m64 -I.
 BENCHMARK_SRCS := $(wildcard benchmarks/*.cu)
 BENCHMARK_BINS := $(patsubst %.cu,%,$(BENCHMARK_SRCS))
 
-TOOL_SRCS := $(filter-out tools/profile_engine_breakdown.cu, $(wildcard tools/*.cu))
+TOOL_SRCS := $(filter-out tools/profile_engine_breakdown.cu tools/profile_mtp_breakdown.cu, $(wildcard tools/*.cu))
 TOOL_BINS := $(patsubst %.cu,%,$(TOOL_SRCS))
 
 ENGINE_LIB := src/libqwen35_sm89.so
