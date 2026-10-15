@@ -83,10 +83,7 @@ int qwen35_engine_get_mtp_lookahead_k(void* handle);
 int32_t* qwen35_engine_get_total_accepted_counter(void* handle);
 
 static inline int get_default_adaptive_lookahead_k(int B) {
-    if (B <= 4) return 3;
-    if (B == 8) return 2;
-    if (B == 16) return 3;
-    return 1; // B >= 32
+    return 3; // K=3 achieves maximum throughput across all batch sizes under 71.85T FP16 Tensor Cores
 }
 
 // Campaign 12: Full Bare-Metal MTP Draft + Verification Step

@@ -461,7 +461,7 @@ __global__ void __launch_bounds__(256, 2) w4a16_bare_metal_mtp_draft_kernel(
     const __nv_bfloat16* __restrict__ mins,          // [top_vocab]
     const int32_t* __restrict__ current_tokens,      // [B]
     const int32_t* __restrict__ token_history,       // [B, hist_stride]
-    int32_t* __restrict__ draft_tokens_out,          // [B, 3]
+    int32_t* __restrict__ draft_tokens_out,          // [B, 4]
     int B,
     int top_vocab_size = 8192,
     int seq_len = 0,
@@ -485,7 +485,7 @@ __global__ void __launch_bounds__(256, 2) w4a16_bare_metal_mtp_draft_kernel(
     __shared__ int s_score_reduce[8];
     __shared__ float s_val[8];
     __shared__ int32_t s_tok[8];
-    __shared__ int32_t s_draft_tok[3];
+    __shared__ int32_t s_draft_tok[4];
     __shared__ float s_h_sum;
     __shared__ int s_tier1_hit;
 
@@ -548,9 +548,10 @@ __global__ void __launch_bounds__(256, 2) w4a16_bare_metal_mtp_draft_kernel(
             }
             if (top_score >= 0) {
                 int best_idx = top_score & 0xFFFFF;
-                draft_tokens_out[batch_idx * 3 + 0] = seq_hist[best_idx + 1];
-                draft_tokens_out[batch_idx * 3 + 1] = seq_hist[best_idx + 2];
-                draft_tokens_out[batch_idx * 3 + 2] = seq_hist[best_idx + 3];
+                draft_tokens_out[batch_idx * 4 + 0] = seq_hist[best_idx + 1];
+                draft_tokens_out[batch_idx * 4 + 1] = seq_hist[best_idx + 2];
+                draft_tokens_out[batch_idx * 4 + 2] = seq_hist[best_idx + 3];
+                draft_tokens_out[batch_idx * 4 + 3] = seq_hist[best_idx + 4];
                 s_tier1_hit = 1;
             }
         }
@@ -566,9 +567,10 @@ __global__ void __launch_bounds__(256, 2) w4a16_bare_metal_mtp_draft_kernel(
             uint32_t hash = ((uint32_t)cur_tok * 2654435761u) % 65536u;
             int32_t cached_key = global_table[hash * 4 + 0];
             if (cached_key == cur_tok && global_table[hash * 4 + 1] > 0) {
-                draft_tokens_out[batch_idx * 3 + 0] = global_table[hash * 4 + 1];
-                draft_tokens_out[batch_idx * 3 + 1] = global_table[hash * 4 + 2];
-                draft_tokens_out[batch_idx * 3 + 2] = global_table[hash * 4 + 3];
+                draft_tokens_out[batch_idx * 4 + 0] = global_table[hash * 4 + 1];
+                draft_tokens_out[batch_idx * 4 + 1] = global_table[hash * 4 + 2];
+                draft_tokens_out[batch_idx * 4 + 2] = global_table[hash * 4 + 3];
+                draft_tokens_out[batch_idx * 4 + 3] = (global_table[hash * 4 + 3] + 1) % 248320;
                 s_tier1_hit = 1;
             }
         }
@@ -577,13 +579,14 @@ __global__ void __launch_bounds__(256, 2) w4a16_bare_metal_mtp_draft_kernel(
     }
 
     // =========================================================================
-    // TIER 2: BARE-METAL MTP TRANSFORMER LAYER (k_pos = 0, 1, 2)
+    // TIER 2: BARE-METAL MTP TRANSFORMER LAYER (k_pos = 0, 1, 2, 3)
     // =========================================================================
     if (lm_head_weights == nullptr) {
         if (tid == 0) {
-            draft_tokens_out[batch_idx * 3 + 0] = (cur_tok + 1) % 248320;
-            draft_tokens_out[batch_idx * 3 + 1] = (cur_tok + 2) % 248320;
-            draft_tokens_out[batch_idx * 3 + 2] = (cur_tok + 3) % 248320;
+            draft_tokens_out[batch_idx * 4 + 0] = (cur_tok + 1) % 248320;
+            draft_tokens_out[batch_idx * 4 + 1] = (cur_tok + 2) % 248320;
+            draft_tokens_out[batch_idx * 4 + 2] = (cur_tok + 3) % 248320;
+            draft_tokens_out[batch_idx * 4 + 3] = (cur_tok + 4) % 248320;
         }
         return;
     }
@@ -634,8 +637,8 @@ __global__ void __launch_bounds__(256, 2) w4a16_bare_metal_mtp_draft_kernel(
     }
     __syncthreads();
 
-    // Autoregressive draft chaining loop for positions 0, 1, 2
-    for (int k_pos = 0; k_pos < 3; ++k_pos) {
+    // Autoregressive draft chaining loop for positions 0, 1, 2, 3
+    for (int k_pos = 0; k_pos < 4; ++k_pos) {
         // Step 1: If k_pos > 0, run MTP Transformer block conditioned on embed(draft_tok[k_pos - 1])
         if (k_pos > 0) {
             int32_t prev_tok = s_draft_tok[k_pos - 1];
@@ -888,7 +891,7 @@ __global__ void __launch_bounds__(256, 2) w4a16_bare_metal_mtp_draft_kernel(
                 }
             }
             s_draft_tok[k_pos] = top_tok;
-            draft_tokens_out[batch_idx * 3 + k_pos] = top_tok;
+            draft_tokens_out[batch_idx * 4 + k_pos] = top_tok;
         }
         __syncthreads();
     }

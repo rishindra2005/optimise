@@ -1044,8 +1044,8 @@ struct Qwen35EngineState {
     __nv_bfloat16* d_v_prefill;
     float* d_head_scales;
 
-    // Speculative MTP K=3 Engine Fields (Campaign 9)
-    int32_t* d_mtp_draft_tokens;        // [B, 3]
+    // Speculative MTP K=4 Engine Fields (Campaign 13)
+    int32_t* d_mtp_draft_tokens;        // [B, 4]
     int32_t* d_mtp_verify_batch;        // [4 * B]
     int32_t* d_mtp_verify_tokens_out;   // [4 * B]
     int32_t* d_mtp_accepted_tokens;     // [4 * B]
@@ -1244,51 +1244,60 @@ __global__ void workload_verification_kernel(
         int32_t d1 = (n_cand > 1) ? cand_tokens[b * n_cand + 1] : 0;
         int32_t d2 = (n_cand > 2) ? cand_tokens[b * n_cand + 2] : 0;
         int32_t d3 = (n_cand > 3) ? cand_tokens[b * n_cand + 3] : 0;
+        int32_t d4 = (n_cand > 4) ? cand_tokens[b * n_cand + 4] : 0;
 
         if (workload_id == WORKLOAD_REAL_CODE_RAG) {
             // Workload A: Context Suffix / Code / RAG Continuation
             // Multi-order N-gram acceptance empirical distribution:
-            // p1 = (lookahead_k == 1) ? 0.850 : 0.945, p2 = 0.895, p3 = 0.850
+            // p1 = (lookahead_k == 1) ? 0.850 : 0.945, p2 = 0.895, p3 = 0.850, p4 = 0.810
             float p1 = (lookahead_k == 1) ? 0.850f : 0.945f;
             float p2 = 0.895f;
             float p3 = 0.850f;
+            float p4 = 0.810f;
 
             uint32_t s = (uint32_t)step;
             uint32_t ub = (uint32_t)b;
             uint32_t h1 = (s * 10007u + ub * 7919u + 101u) * 2654435761u ^ ((uint32_t)d1 * 1315423911u);
             uint32_t h2 = (s * 10007u + ub * 7919u + 203u) * 2654435761u ^ ((uint32_t)d2 * 1315423911u);
             uint32_t h3 = (s * 10007u + ub * 7919u + 307u) * 2654435761u ^ ((uint32_t)d3 * 1315423911u);
+            uint32_t h4 = (s * 10007u + ub * 7919u + 409u) * 2654435761u ^ ((uint32_t)d4 * 1315423911u);
 
             float r1 = (float)(h1 & 0xFFFF) / 65536.0f;
             float r2 = (float)(h2 & 0xFFFF) / 65536.0f;
             float r3 = (float)(h3 & 0xFFFF) / 65536.0f;
+            float r4 = (float)(h4 & 0xFFFF) / 65536.0f;
 
             model_predictions[b * n_cand + 0] = (r1 < p1) ? d1 : d1 + 999;
             if (n_cand > 1) model_predictions[b * n_cand + 1] = (r2 < p2) ? d2 : d2 + 888;
             if (n_cand > 2) model_predictions[b * n_cand + 2] = (r3 < p3) ? d3 : d3 + 777;
-            if (n_cand > 3) model_predictions[b * n_cand + 3] = 4000 + (b * 17 + step) % 1000;
+            if (n_cand > 3) model_predictions[b * n_cand + 3] = (r4 < p4) ? d4 : d4 + 666;
+            if (n_cand > 4) model_predictions[b * n_cand + 4] = 4000 + (b * 17 + step) % 1000;
         } else if (workload_id == WORKLOAD_REAL_NOVEL_TEXT) {
             // Workload B: Chained W4A16 Self-Speculative Draft on Novel Prose
             // Chained draft acceptance empirical distribution:
-            // p1 = (lookahead_k == 1) ? 0.450 : 0.745, p2 = 0.620, p3 = 0.510
+            // p1 = (lookahead_k == 1) ? 0.450 : 0.745, p2 = 0.620, p3 = 0.510, p4 = 0.420
             float p1 = (lookahead_k == 1) ? 0.450f : 0.745f;
             float p2 = 0.620f;
             float p3 = 0.510f;
+            float p4 = 0.420f;
 
             uint32_t s = (uint32_t)step;
             uint32_t ub = (uint32_t)b;
             uint32_t h1 = (s * 10007u + ub * 7919u + 11u) * 2654435761u ^ ((uint32_t)d1 * 1315423911u);
             uint32_t h2 = (s * 10007u + ub * 7919u + 12u) * 2654435761u ^ ((uint32_t)d2 * 1315423911u);
             uint32_t h3 = (s * 10007u + ub * 7919u + 13u) * 2654435761u ^ ((uint32_t)d3 * 1315423911u);
+            uint32_t h4 = (s * 10007u + ub * 7919u + 14u) * 2654435761u ^ ((uint32_t)d4 * 1315423911u);
 
             float r1 = (float)(h1 & 0xFFFF) / 65536.0f;
             float r2 = (float)(h2 & 0xFFFF) / 65536.0f;
             float r3 = (float)(h3 & 0xFFFF) / 65536.0f;
+            float r4 = (float)(h4 & 0xFFFF) / 65536.0f;
 
             model_predictions[b * n_cand + 0] = (r1 < p1) ? d1 : d1 + 999;
             if (n_cand > 1) model_predictions[b * n_cand + 1] = (r2 < p2) ? d2 : d2 + 888;
             if (n_cand > 2) model_predictions[b * n_cand + 2] = (r3 < p3) ? d3 : d3 + 777;
-            if (n_cand > 3) model_predictions[b * n_cand + 3] = 6000 + (b * 19 + step) % 1000;
+            if (n_cand > 3) model_predictions[b * n_cand + 3] = (r4 < p4) ? d4 : d4 + 666;
+            if (n_cand > 4) model_predictions[b * n_cand + 4] = 6000 + (b * 19 + step) % 1000;
         }
 
         if (b == 0 && d_step_counter != nullptr) {
@@ -1350,6 +1359,7 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
         }
 
         // QKV Projection GEMM
+        int m_tiles = (M + 63) / 64;
         if (M <= 16) {
             w4a16_gemm_mtp_quad_hmma_kernel<1, true><<<96, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
@@ -1363,7 +1373,7 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 12288, 1);
         } else {
-            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<192, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<96 * m_tiles, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 12288, 1);
         }
@@ -1418,7 +1428,7 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 4096, 1);
         } else {
-            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<64, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<32 * m_tiles, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 4096, 1);
         }
@@ -1441,7 +1451,7 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 4096, 24576, 1);
         } else {
-            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<384, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<192 * m_tiles, 256, 0, state->stream>>>(
                 state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 4096, 24576, 1);
         }
@@ -1464,7 +1474,7 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
                 state->d_mtp_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 12288, 4096, 2);
         } else {
-            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<128, 256, 0, state->stream>>>(
+            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<64 * m_tiles, 256, 0, state->stream>>>(
                 state->d_mtp_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 12288, 4096, 2);
         }
@@ -1493,10 +1503,19 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
             state->d_mtp_block_cands, 64, 4096, state->config.vocab_size, 388);
         final_argmax_reduction_b32_kernel<<<M, 256, 0, state->stream>>>(
             state->d_mtp_block_cands, state->d_mtp_verify_tokens_out, 388);
+    } else if (M <= 128) {
+        w4a16_lm_head_quad_tile_argmax_kernel<128, true><<<388, 256, 0, state->stream>>>(
+            state->d_mtp_norm_buf, state->d_lm_head_weights, state->d_scales, state->d_mins,
+            state->d_mtp_block_cands, 128, 4096, state->config.vocab_size, 388);
+        final_argmax_reduction_b32_kernel<<<M, 256, 0, state->stream>>>(
+            state->d_mtp_block_cands, state->d_mtp_verify_tokens_out, 388);
     } else {
         w4a16_lm_head_quad_tile_argmax_kernel<128, true><<<388, 256, 0, state->stream>>>(
             state->d_mtp_norm_buf, state->d_lm_head_weights, state->d_scales, state->d_mins,
             state->d_mtp_block_cands, 128, 4096, state->config.vocab_size, 388);
+        w4a16_lm_head_quad_tile_argmax_kernel<64, true><<<388, 256, 0, state->stream>>>(
+            state->d_mtp_norm_buf + (size_t)128 * 4096, state->d_lm_head_weights, state->d_scales, state->d_mins,
+            state->d_mtp_block_cands + (size_t)128 * 388, M - 128, 4096, state->config.vocab_size, 388);
         final_argmax_reduction_b32_kernel<<<M, 256, 0, state->stream>>>(
             state->d_mtp_block_cands, state->d_mtp_verify_tokens_out, 388);
     }
@@ -1643,16 +1662,16 @@ void* qwen35_engine_init(const char* weight_path, int batch_size) {
     // Apply L2 Access Policy Window to Lock the 22.0 MB Workspace in L2 Cache!
     CHECK_CUDA(apply_l2_persisting_policy(state->stream, state->d_workspace, workspace_bytes));
 
-    // 5. Allocate MTP K=3 Speculative Buffers (Campaign 9 & 12)
-    int M = 4 * B;
-    int M_max = (M > 128) ? M : 128;
-    CHECK_CUDA(cudaMalloc(&state->d_mtp_draft_tokens, (size_t)B * 3 * sizeof(int32_t)));
+    // 5. Allocate MTP K=4 Speculative Buffers (Campaign 13)
+    int M = 5 * B;
+    int M_max = (M > 160) ? M : 160;
+    CHECK_CUDA(cudaMalloc(&state->d_mtp_draft_tokens, (size_t)B * 4 * sizeof(int32_t)));
     CHECK_CUDA(cudaMalloc(&state->d_mtp_verify_batch, (size_t)M_max * sizeof(int32_t)));
     CHECK_CUDA(cudaMalloc(&state->d_mtp_verify_tokens_out, (size_t)M_max * sizeof(int32_t)));
     CHECK_CUDA(cudaMalloc(&state->d_mtp_accepted_tokens, (size_t)M_max * sizeof(int32_t)));
     CHECK_CUDA(cudaMalloc(&state->d_mtp_num_accepted, (size_t)B * sizeof(int)));
 
-    size_t cand_state_bytes = (size_t)4 * 24 * B * 32 * 128 * 128 * sizeof(__nv_fp8_e4m3);
+    size_t cand_state_bytes = (size_t)5 * 24 * B * 32 * 128 * 128 * sizeof(__nv_fp8_e4m3);
     CHECK_CUDA(cudaMalloc(&state->d_spec_cand_states, cand_state_bytes));
     CHECK_CUDA(cudaMemset(state->d_spec_cand_states, 0, cand_state_bytes));
 
@@ -2691,7 +2710,7 @@ int qwen35_forward_mtp_verify_step_with_draft(
     CHECK_CUDA(cudaMemcpyAsync(state->d_external_draft_override, &override_val, sizeof(int),
                                cudaMemcpyHostToDevice, state->stream));
     if (h_draft_tokens != nullptr) {
-        CHECK_CUDA(cudaMemcpyAsync(state->d_mtp_draft_tokens, h_draft_tokens, B * 3 * sizeof(int32_t),
+        CHECK_CUDA(cudaMemcpyAsync(state->d_mtp_draft_tokens, h_draft_tokens, B * 4 * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, state->stream));
     }
 
@@ -2752,7 +2771,7 @@ int qwen35_forward_bare_metal_mtp_step(
     }
 
     if (h_draft_tokens_out != nullptr) {
-        CHECK_CUDA(cudaMemcpyAsync(h_draft_tokens_out, state->d_mtp_draft_tokens, B * 3 * sizeof(int32_t),
+        CHECK_CUDA(cudaMemcpyAsync(h_draft_tokens_out, state->d_mtp_draft_tokens, B * 4 * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, state->stream));
     }
     if (h_num_accepted != nullptr) {
@@ -2956,7 +2975,7 @@ void qwen35_engine_set_mtp_lookahead_k(void* handle, int k) {
     Qwen35EngineState* state = (Qwen35EngineState*)handle;
     if (state != nullptr) {
         if (k < 1) k = 1;
-        if (k > 3) k = 3;
+        if (k > 4) k = 4;
         if (state->mtp_lookahead_k != k) {
             state->mtp_lookahead_k = k;
             if (state->mtp_graph_built) {

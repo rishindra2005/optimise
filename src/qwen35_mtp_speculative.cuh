@@ -586,10 +586,10 @@ __global__ void __launch_bounds__(256, 2) w4a16_mtp_draft_head_kernel(
 // =============================================================================
 __global__ void mtp_pack_verification_batch_kernel(
     const int32_t* __restrict__ current_tokens, // [B]
-    const int32_t* __restrict__ draft_tokens,   // [B, 3]
+    const int32_t* __restrict__ draft_tokens,   // [B, 4]
     int32_t* __restrict__ verify_batch_tokens,  // [n_cand * B]
     int B,
-    int n_cand = 4)
+    int n_cand = 5)
 {
     int b = blockIdx.x; // 0..B-1
     int tid = threadIdx.x;
@@ -597,7 +597,7 @@ __global__ void mtp_pack_verification_batch_kernel(
     if (tid == 0 && b < B) {
         verify_batch_tokens[n_cand * b + 0] = current_tokens[b];
         for (int i = 1; i < n_cand; ++i) {
-            verify_batch_tokens[n_cand * b + i] = draft_tokens[b * 3 + (i - 1)];
+            verify_batch_tokens[n_cand * b + i] = draft_tokens[b * 4 + (i - 1)];
         }
     }
 }
@@ -621,7 +621,7 @@ __global__ void mtp_causal_conv1d_silu_kernel(
     __nv_bfloat16* __restrict__ qkv_conv,           // [n_cand * B, 8192]
     int B,
     int channels = 8192,
-    int n_cand = 4)
+    int n_cand = 5)
 {
     int batch_idx = blockIdx.y;
     int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -640,20 +640,20 @@ __global__ void mtp_causal_conv1d_silu_kernel(
     float b  = conv_bias ? conv_bias[c] : 0.0f;
 
     // Load candidate projections up to n_cand safely
-    float r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float r[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < 5; ++m) {
         if (m < n_cand) {
             r[m] = __bfloat162float(qkv_raw[(batch_idx * n_cand + m) * channels + c]);
         }
     }
 
     #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < 5; ++m) {
         if (m < n_cand) {
-            float in0 = (m == 0) ? h0 : ((m == 1) ? h1 : ((m == 2) ? h2 : r[0]));
-            float in1 = (m == 0) ? h1 : ((m == 1) ? h2 : ((m == 2) ? r[0] : r[1]));
-            float in2 = (m == 0) ? h2 : ((m == 1) ? r[0] : ((m == 2) ? r[1] : r[2]));
+            float in0 = (m == 0) ? h0 : ((m == 1) ? h1 : ((m == 2) ? h2 : r[m - 3]));
+            float in1 = (m == 0) ? h1 : ((m == 1) ? h2 : r[m - 2]);
+            float in2 = (m == 0) ? h2 : r[m - 1];
             float in3 = r[m];
             float y = in0 * w0 + in1 * w1 + in2 * w2 + in3 * w3 + b;
             float out = conv_weights ? silu(y) : in3;
@@ -704,7 +704,7 @@ __global__ void fused_gated_deltanet_mtp_verify_kernel(
     __nv_fp8_e4m3* __restrict__ spec_cand_states,    // [4, B, 32, 128, 128] Candidate states
     __nv_bfloat16* __restrict__ out_proj_buf,        // [n_cand * B, 4096]
     int B,
-    int n_cand = 4)
+    int n_cand = 5)
 {
     int head_idx = blockIdx.x;   // 0..31
     int batch_idx = blockIdx.y;  // 0..B-1
@@ -712,15 +712,15 @@ __global__ void fused_gated_deltanet_mtp_verify_kernel(
 
     int k_head_idx = head_idx / 2;
 
-    __shared__ float s_k[4][128];
-    __shared__ float s_q[4][128];
-    __shared__ float s_reduce[4][4];
+    __shared__ float s_k[5][128];
+    __shared__ float s_q[5][128];
+    __shared__ float s_reduce[5][4];
     __shared__ float s_alpha, s_beta;
 
     // Stage Q, K, V for candidate tokens into shared memory & registers
-    float v_val[4];
+    float v_val[5];
     #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < 5; ++m) {
         if (m < n_cand) {
             int tok_idx = batch_idx * n_cand + m;
             int q_offset = tok_idx * 8192 + k_head_idx * 128 + col;
@@ -747,29 +747,29 @@ __global__ void fused_gated_deltanet_mtp_verify_kernel(
     float alpha = s_alpha;
     float beta = s_beta;
 
-    // Step 0: Precompute inner products s_kk[4][4] and s_kq[4][4] in shared memory
-    __shared__ float s_kk[4][4];
-    __shared__ float s_kq[4][4];
-    __shared__ float s_red_kk[4][4][4];
-    __shared__ float s_red_kq[4][4][4];
+    // Step 0: Precompute inner products s_kk[5][5] and s_kq[5][5] in shared memory
+    __shared__ float s_kk[5][5];
+    __shared__ float s_kq[5][5];
+    __shared__ float s_red_kk[5][5][4];
+    __shared__ float s_red_kq[5][5][4];
 
     int warp_id = col / 32;
     int lane_id = col % 32;
 
-    float my_k[4];
-    float my_q[4];
+    float my_k[5];
+    float my_q[5];
     #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < 5; ++m) {
         my_k[m] = s_k[m][col];
         my_q[m] = s_q[m][col];
     }
 
-    float kk_accum[4][4];
-    float kq_accum[4][4];
+    float kk_accum[5][5];
+    float kq_accum[5][5];
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < 5; ++j) {
             kk_accum[i][j] = my_k[i] * my_k[j];
             kq_accum[i][j] = my_k[i] * my_q[j];
         }
@@ -779,9 +779,9 @@ __global__ void fused_gated_deltanet_mtp_verify_kernel(
     #pragma unroll
     for (int offset = 16; offset > 0; offset /= 2) {
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < 5; ++j) {
                 kk_accum[i][j] += __shfl_down_sync(0xffffffff, kk_accum[i][j], offset);
                 kq_accum[i][j] += __shfl_down_sync(0xffffffff, kq_accum[i][j], offset);
             }
@@ -791,30 +791,30 @@ __global__ void fused_gated_deltanet_mtp_verify_kernel(
     // Lane 0 of each warp writes its warp reduction into shared memory
     if (lane_id == 0) {
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < 5; ++j) {
                 s_red_kk[i][j][warp_id] = kk_accum[i][j];
                 s_red_kq[i][j][warp_id] = kq_accum[i][j];
             }
         }
     }
 
-    // EXACTLY 1 BARRIER (cut from 32 barriers)!
     __syncthreads();
 
     // Warp 0 reduces across the 4 warps into s_kk and s_kq
-    if (warp_id == 0 && lane_id < 16) {
-        int i = lane_id / 4;
-        int j = lane_id % 4;
+    if (warp_id == 0 && lane_id < 25) {
+        int i = lane_id / 5;
+        int j = lane_id % 5;
         s_kk[i][j] = s_red_kk[i][j][0] + s_red_kk[i][j][1] + s_red_kk[i][j][2] + s_red_kk[i][j][3];
         s_kq[i][j] = s_red_kq[i][j][0] + s_red_kq[i][j][1] + s_red_kq[i][j][2] + s_red_kq[i][j][3];
     }
+    __syncthreads();
 
-    // Step 1: Stream S_0 from DRAM ONCE via non-coherent cache (__ldg) and compute 4 projection dots for K and Q
+    // Step 1: Stream S_0 from DRAM ONCE via non-coherent cache (__ldg) and compute 5 projection dots for K and Q
     size_t state_base = (((size_t)batch_idx * 32 + head_idx) * 128) * 128 + col;
-    float dot_k[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float dot_q[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float dot_k[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float dot_q[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     #pragma unroll 8
     for (int r = 0; r < 128; ++r) {
@@ -823,13 +823,16 @@ __global__ void fused_gated_deltanet_mtp_verify_kernel(
         dot_k[1] += s * s_k[1][r];
         dot_k[2] += s * s_k[2][r];
         dot_k[3] += s * s_k[3][r];
+        dot_k[4] += s * s_k[4][r];
+
         dot_q[0] += s * s_q[0][r];
         dot_q[1] += s * s_q[1][r];
         dot_q[2] += s * s_q[2][r];
         dot_q[3] += s * s_q[3][r];
+        dot_q[4] += s * s_q[4][r];
     }
 
-    // Step 2: Zero-Rollback Multi-Step State Advance across 4 candidate steps
+    // Step 2: Zero-Rollback Multi-Step State Advance across 5 candidate steps
     // Step m = 0
     float v_hat_0 = dot_k[0];
     float err_0 = v_val[0] - alpha * v_hat_0;
@@ -850,17 +853,19 @@ __global__ void fused_gated_deltanet_mtp_verify_kernel(
     float err_3 = v_val[3] - alpha * v_hat_3;
     float o_3 = alpha * (alpha * (alpha * (alpha * dot_q[3] + beta * s_kq[0][3] * err_0) + beta * s_kq[1][3] * err_1) + beta * s_kq[2][3] * err_2) + beta * s_kq[3][3] * err_3;
 
-    float o_vals[4] = {o_0, o_1, o_2, o_3};
+    // Step m = 4
+    float v_hat_4 = alpha * (alpha * (alpha * (alpha * dot_k[4] + beta * s_kk[0][4] * err_0) + beta * s_kk[1][4] * err_1) + beta * s_kk[2][4] * err_2) + beta * s_kk[3][4] * err_3;
+    float err_4 = v_val[4] - alpha * v_hat_4;
+    float o_4 = alpha * (alpha * (alpha * (alpha * (alpha * dot_q[4] + beta * s_kq[0][4] * err_0) + beta * s_kq[1][4] * err_1) + beta * s_kq[2][4] * err_2) + beta * s_kq[3][4] * err_3) + beta * s_kq[4][4] * err_4;
 
-    // Candidate states are NOT written to DRAM during verification!
-    // Pure in-register advance; DRAM state writes completely eliminated.
+    float o_vals[5] = {o_0, o_1, o_2, o_3, o_4};
 
     // =========================================================================
-    // PER-HEAD RMSNORM & SILU GATE EPILOGUE FOR ALL 4 CANDIDATE TOKENS
+    // PER-HEAD RMSNORM & SILU GATE EPILOGUE FOR ALL 5 CANDIDATE TOKENS
     // =========================================================================
 
     #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < 5; ++m) {
         float val = o_vals[m] * o_vals[m];
         #pragma unroll
         for (int offset = 16; offset > 0; offset /= 2) {
@@ -872,7 +877,7 @@ __global__ void fused_gated_deltanet_mtp_verify_kernel(
 
     if (warp_id == 0) {
         #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 5; ++m) {
             float total = (lane_id < 4) ? s_reduce[m][lane_id] : 0.0f;
             #pragma unroll
             for (int offset = 2; offset > 0; offset /= 2) {
@@ -884,7 +889,7 @@ __global__ void fused_gated_deltanet_mtp_verify_kernel(
     __syncthreads();
 
     #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < 5; ++m) {
         if (m < n_cand) {
             float rrms = rsqrtf(s_reduce[m][0] / 128.0f + 1e-6f);
             int tok_idx = batch_idx * n_cand + m;
@@ -989,9 +994,9 @@ __global__ void fast_gqa_mtp_verify_kernel(
     int q_h = kv_head * 4 + warp_id;                   // Query Head: 0..15
 
     __shared__ int s_page_table[128];
-    __shared__ float s_k_cand[4][256];
-    __shared__ float s_v_cand[4][256];
-    __shared__ __nv_bfloat16 s_q[4][4][256];
+    __shared__ float s_k_cand[5][256];
+    __shared__ float s_v_cand[5][256];
+    __shared__ __nv_bfloat16 s_q[5][4][256];
     __shared__ SharedKVTilesSpec s_kv;
 
     if (tid < 128) {
@@ -999,14 +1004,12 @@ __global__ void fast_gqa_mtp_verify_kernel(
     }
 
     // 100% Register-Resident accumulators across entire past KV & causal candidate loops!
-    // Completely eliminates s_accum_v[4][4][256] (16 KB SMEM), s_max_score[4][4], and s_sum_exp[4][4].
-    // Uses packed half2 acc_v2[4][4] to maintain full 16 active accumulators in just 16 32-bit registers!
-    float cur_max[4];
-    float cur_sum[4];
-    __half2 acc_v2[4][4];
+    float cur_max[5];
+    float cur_sum[5];
+    __half2 acc_v2[5][4];
 
     #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < 5; ++m) {
         cur_max[m] = -1e20f;
         cur_sum[m] = 0.0f;
         #pragma unroll
@@ -1017,7 +1020,7 @@ __global__ void fast_gqa_mtp_verify_kernel(
 
     // Populate TRUE candidate K and V vectors into shared memory for causal block attention
     #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < 5; ++m) {
         if (m >= n_cand) break;
         int tok_idx = batch_idx * n_cand + m;
         int kv_base = (tok_idx * 4 + kv_head) * 256;
@@ -1041,7 +1044,7 @@ __global__ void fast_gqa_mtp_verify_kernel(
 
     // Stage and pre-normalize Q for active candidate tokens for this warp's assigned Query Head q_h
     #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < 5; ++m) {
         if (m >= n_cand) break;
         int tok_idx = batch_idx * n_cand + m;
         int q_base = (tok_idx * 16 + q_h) * 256;
@@ -1091,7 +1094,7 @@ __global__ void fast_gqa_mtp_verify_kernel(
     if (num_splits > 1 && split_start >= seq_len && split_idx < num_splits - 1) {
         if (lane_id == 0 && split_max_buf != nullptr) {
             #pragma unroll
-            for (int m = 0; m < 4; ++m) {
+            for (int m = 0; m < 5; ++m) {
                 if (m >= n_cand) break;
                 int tok_idx = batch_idx * n_cand + m;
                 int head_idx = tok_idx * 16 + q_h;
@@ -1133,7 +1136,7 @@ __global__ void fast_gqa_mtp_verify_kernel(
         if (tokens_in_tile > 8) tokens_in_tile = 8;
 
         #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 5; ++m) {
             if (m >= n_cand) break;
 
             float q[8];
@@ -1189,7 +1192,7 @@ __global__ void fast_gqa_mtp_verify_kernel(
     // Evaluated only on the final split (split_idx == num_splits - 1)
     if (split_idx == num_splits - 1) {
         #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 5; ++m) {
             if (m >= n_cand) break;
 
             float q[8];
@@ -1238,7 +1241,7 @@ __global__ void fast_gqa_mtp_verify_kernel(
     // partial accumulators to DRAM for fast merge. Otherwise, direct single-pass output write.
     if (num_splits > 1 && split_max_buf != nullptr) {
         #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 5; ++m) {
             if (m >= n_cand) break;
             int tok_idx = batch_idx * n_cand + m;
             int head_idx = tok_idx * 16 + q_h;
@@ -1257,7 +1260,7 @@ __global__ void fast_gqa_mtp_verify_kernel(
         }
     } else {
         #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 5; ++m) {
             if (m >= n_cand) break;
             float inv_sum = 1.0f / (cur_sum[m] + 1e-6f);
             int tok_idx = batch_idx * n_cand + m;
@@ -1409,9 +1412,9 @@ __global__ void mtp_verify_and_commit_state_kernel(
     int n_cand = (n_cand_param > 0) ? n_cand_param : (lookahead_k + 1);
 
     __shared__ int s_num_accepted;
-    __shared__ float s_k[4][128];
-    __shared__ float s_kk[4][4];
-    __shared__ float s_red_kk[4][4][4];
+    __shared__ float s_k[5][128];
+    __shared__ float s_kk[5][5];
+    __shared__ float s_red_kk[5][5][4];
     __shared__ float s_alpha;
     __shared__ float s_beta;
 
@@ -1434,6 +1437,12 @@ __global__ void mtp_verify_and_commit_state_kernel(
 
                 if (lookahead_k >= 3 && draft_3 == pred_2) {
                     n_acc = 4;
+                    int32_t pred_3 = model_predictions[batch_idx * n_cand + 3];
+                    int32_t draft_4 = (n_cand > 4) ? cand_tokens[batch_idx * n_cand + 4] : -1;
+
+                    if (lookahead_k >= 4 && draft_4 == pred_3) {
+                        n_acc = 5;
+                    }
                 }
             }
         }
@@ -1445,6 +1454,7 @@ __global__ void mtp_verify_and_commit_state_kernel(
             if (n_acc >= 2 && n_cand > 1) accepted_tokens_out[batch_idx * n_cand + 1] = model_predictions[batch_idx * n_cand + 1];
             if (n_acc >= 3 && n_cand > 2) accepted_tokens_out[batch_idx * n_cand + 2] = model_predictions[batch_idx * n_cand + 2];
             if (n_acc >= 4 && n_cand > 3) accepted_tokens_out[batch_idx * n_cand + 3] = model_predictions[batch_idx * n_cand + 3];
+            if (n_acc >= 5 && n_cand > 4) accepted_tokens_out[batch_idx * n_cand + 4] = model_predictions[batch_idx * n_cand + 4];
             if (d_total_accepted_counter != nullptr) {
                 atomicAdd(d_total_accepted_counter, n_acc);
             }
@@ -1493,9 +1503,9 @@ __global__ void mtp_verify_and_commit_state_kernel(
 
     const __nv_bfloat16* l_qkv = (qkv_layer_stride > 0) ? (qkv_conv + (size_t)layer_idx * qkv_layer_stride) : qkv_conv;
 
-    float v_val[4];
+    float v_val[5];
     #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < 5; ++m) {
         if (m < n_cand) {
             int tok_idx = batch_idx * n_cand + m;
             int k_offset = tok_idx * 8192 + 2048 + k_head_idx * 128 + col;
@@ -1509,17 +1519,17 @@ __global__ void mtp_verify_and_commit_state_kernel(
     }
     __syncthreads();
 
-    float my_k[4];
+    float my_k[5];
     #pragma unroll
-    for (int m = 0; m < 4; ++m) {
+    for (int m = 0; m < 5; ++m) {
         my_k[m] = s_k[m][col];
     }
 
-    float kk_accum[4][4];
+    float kk_accum[5][5];
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < 5; ++j) {
             kk_accum[i][j] = my_k[i] * my_k[j];
         }
     }
@@ -1527,9 +1537,9 @@ __global__ void mtp_verify_and_commit_state_kernel(
     #pragma unroll
     for (int offset = 16; offset > 0; offset /= 2) {
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < 5; ++j) {
                 kk_accum[i][j] += __shfl_down_sync(0xffffffff, kk_accum[i][j], offset);
             }
         }
@@ -1537,24 +1547,24 @@ __global__ void mtp_verify_and_commit_state_kernel(
 
     if (lane_id == 0) {
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < 5; ++j) {
                 s_red_kk[i][j][warp_id] = kk_accum[i][j];
             }
         }
     }
     __syncthreads();
 
-    if (warp_id == 0 && lane_id < 16) {
-        int i = lane_id / 4;
-        int j = lane_id % 4;
+    if (warp_id == 0 && lane_id < 25) {
+        int i = lane_id / 5;
+        int j = lane_id % 5;
         s_kk[i][j] = s_red_kk[i][j][0] + s_red_kk[i][j][1] + s_red_kk[i][j][2] + s_red_kk[i][j][3];
     }
     __syncthreads();
 
     size_t state_base = (((size_t)layer_idx * B + batch_idx) * 32 + head_idx) * 16384 + col;
-    float dot_k[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float dot_k[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     #pragma unroll 8
     for (int r = 0; r < 128; ++r) {
@@ -1563,9 +1573,10 @@ __global__ void mtp_verify_and_commit_state_kernel(
         dot_k[1] += s * s_k[1][r];
         dot_k[2] += s * s_k[2][r];
         dot_k[3] += s * s_k[3][r];
+        dot_k[4] += s * s_k[4][r];
     }
 
-    float err[4];
+    float err[5];
     // m = 0
     float v_hat_0 = dot_k[0];
     err[0] = v_val[0] - alpha * v_hat_0;
@@ -1582,12 +1593,16 @@ __global__ void mtp_verify_and_commit_state_kernel(
     float v_hat_3 = alpha * (alpha * (alpha * dot_k[3] + beta * s_kk[0][3] * err[0]) + beta * s_kk[1][3] * err[1]) + beta * s_kk[2][3] * err[2];
     err[3] = v_val[3] - alpha * v_hat_3;
 
+    // m = 4
+    float v_hat_4 = alpha * (alpha * (alpha * (alpha * dot_k[4] + beta * s_kk[0][4] * err[0]) + beta * s_kk[1][4] * err[1]) + beta * s_kk[2][4] * err[2]) + beta * s_kk[3][4] * err[3];
+    err[4] = v_val[4] - alpha * v_hat_4;
+
     // In-place advance state across the n_acc accepted steps and write back to state_arena_fp8
     #pragma unroll 8
     for (int r = 0; r < 128; ++r) {
         float s = float(state_arena_fp8[state_base + r * 128]);
         #pragma unroll
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 5; ++m) {
             if (m < n_acc) {
                 s = alpha * s + beta * s_k[m][r] * err[m];
             }
@@ -1614,8 +1629,9 @@ __global__ void mtp_verify_and_commit_state_kernel(
                 float v4 = (n_cand > 1) ? __bfloat162float(l_qkv[raw_base + 1 * 8192 + c]) : 0.0f; // raw[1]
                 float v5 = (n_cand > 2) ? __bfloat162float(l_qkv[raw_base + 2 * 8192 + c]) : 0.0f; // raw[2]
                 float v6 = (n_cand > 3) ? __bfloat162float(l_qkv[raw_base + 3 * 8192 + c]) : 0.0f; // raw[3]
+                float v7 = (n_cand > 4) ? __bfloat162float(l_qkv[raw_base + 4 * 8192 + c]) : 0.0f; // raw[4]
 
-                float V[7] = {v0, v1, v2, v3, v4, v5, v6};
+                float V[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
 
                 // Shift history states by n_acc accepted tokens:
                 // New history is [V[n_acc], V[n_acc + 1], V[n_acc + 2]]
