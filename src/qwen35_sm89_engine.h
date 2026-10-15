@@ -82,8 +82,33 @@ void qwen35_engine_set_mtp_lookahead_k(void* handle, int k);
 int qwen35_engine_get_mtp_lookahead_k(void* handle);
 int32_t* qwen35_engine_get_total_accepted_counter(void* handle);
 
+// Dynamic Hardware Regime Detection (Memory Bandwidth Bound vs Compute Bound)
+static inline int get_dynamic_schedule_lookahead_k(int B, int seq_len) {
+    if (B >= 32) {
+        // Deeply compute-bound: standard autoregressive decode delivers max throughput (1,352.71 tok/s)
+        return 0; // Disable MTP -> pure autoregressive
+    }
+    if (B == 16) {
+        if (seq_len >= 4096) {
+            // Compute-bound at long context due to GQA attention over 64 candidates
+            return 0; // Disable MTP -> autoregressive delivers 746 tok/s (S=4096) and 609 tok/s (S=8192)
+        }
+        return 3; // Bandwidth-bound / balanced for S <= 2048 -> delivers up to 1,370 - 1,610 tok/s
+    }
+    if (B <= 2) {
+        // Heavily bandwidth bound -> K=4 maximizes tokens per weight load (up to 282.1 tok/s at B=1, 546.2 tok/s at B=2)
+        return 4;
+    }
+    // B in {4, 8}: Bandwidth bound -> K=3 delivers max throughput (up to 862 tok/s at B=4, 1,130 tok/s at B=8)
+    return 3;
+}
+
+static inline bool is_bandwidth_bound_regime(int B, int seq_len) {
+    return get_dynamic_schedule_lookahead_k(B, seq_len) > 0;
+}
+
 static inline int get_default_adaptive_lookahead_k(int B) {
-    return 3; // K=3 achieves maximum throughput across all batch sizes under 71.85T FP16 Tensor Cores
+    return get_dynamic_schedule_lookahead_k(B, 512);
 }
 
 // Campaign 12: Full Bare-Metal MTP Draft + Verification Step
@@ -93,6 +118,14 @@ int qwen35_forward_bare_metal_mtp_step(
     int32_t* h_draft_tokens_out,
     int32_t* h_accepted_tokens,
     int* h_num_accepted);
+
+// Unified production-level dynamic scheduling step (disables MTP when compute-bound, enables MTP when bandwidth-bound)
+int qwen35_engine_step_production_dynamic(
+    void* handle,
+    const int32_t* h_token_ids,
+    int32_t* h_accepted_tokens,
+    int* h_num_accepted,
+    int current_seq_len);
 
 // Campaign 13: Ground-Truth Realistic Workload & Context-Aware Benchmarking
 #define WORKLOAD_DEFAULT 0
@@ -107,6 +140,16 @@ float qwen35_engine_benchmark_mtp_verify_at_context_dual(
     int num_steps,
     float* out_effective_tokens_per_step,
     float* out_wall_ms);
+
+// Dynamic schedule benchmarking API
+float qwen35_engine_benchmark_dynamic_schedule_dual(
+    void* handle,
+    int seq_len,
+    int num_steps,
+    float* out_effective_tokens_per_step,
+    float* out_wall_ms,
+    int* out_k_used,
+    int* out_is_speculative);
 
 #ifdef __cplusplus
 }

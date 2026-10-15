@@ -990,6 +990,7 @@ struct Qwen35EngineState {
     cudaStream_t stream;
     cudaGraph_t graph;
     cudaGraphExec_t graph_exec;
+    bool graph_built;
 
     // Persistent GPU Allocations
     __nv_fp8_e4m3* d_state_arena_fp8;   // [16, 24, 32, 128, 128] = 192 MB (SSM)
@@ -1101,6 +1102,13 @@ void build_cuda_graph(Qwen35EngineState* state) {
     int B = state->config.batch_size;
     int num_lm_blocks = (state->config.vocab_size + 127) / 128; // 1940 blocks
 
+    if (state->graph_built) {
+        CHECK_CUDA(cudaStreamSynchronize(state->stream));
+        CHECK_CUDA(cudaGraphExecDestroy(state->graph_exec));
+        CHECK_CUDA(cudaGraphDestroy(state->graph));
+        state->graph_built = false;
+    }
+
     CHECK_CUDA(cudaStreamBeginCapture(state->stream, cudaStreamCaptureModeGlobal));
 
     for (int l = 0; l < state->config.num_layers; ++l) {
@@ -1139,12 +1147,32 @@ void build_cuda_graph(Qwen35EngineState* state) {
                     state->d_norm_buf, B);
             }
         } else {
-            // Pattern 2: Fast Double-Buffered FP8 GQA (8 Layers, 0.761 ms for S <= 1024)
-            fast_gqa_paged_gated_fp8_doublebuf_kernel<<<dim3(16, B), 128, 0, state->stream>>>(
-                state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, state->d_q_norm_w,
-                state->d_paged_k_pool_fp8, state->d_paged_v_pool_fp8,
-                state->d_k_scales, state->d_v_scales, state->d_page_table,
-                state->d_norm_buf, B, 512, 64);
+            // Pattern 2: Fast Double-Buffered FP8 GQA with Dynamic Split-KV for S > 1024
+            int seq_len = (state->max_seq_len > 0) ? state->max_seq_len : 512;
+            if (seq_len <= 1024) {
+                fast_gqa_paged_gated_fp8_doublebuf_kernel<<<dim3(16, B), 128, 0, state->stream>>>(
+                    state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, state->d_q_norm_w,
+                    state->d_paged_k_pool_fp8, state->d_paged_v_pool_fp8,
+                    state->d_k_scales, state->d_v_scales, state->d_page_table,
+                    state->d_norm_buf, B, seq_len, 64);
+            } else {
+                int N_splits = get_adaptive_split_kv_splits(B, seq_len);
+                int tokens_per_split = (seq_len + N_splits - 1) / N_splits;
+                dim3 grid_split_grouped(4, N_splits, B);
+                dim3 block_split_grouped(128);
+                dim3 grid_merge(16, B);
+                dim3 block_merge(32);
+                fast_gqa_grouped_splitkv_fp8_kernel<<<grid_split_grouped, block_split_grouped, 0, state->stream>>>(
+                    state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, state->d_q_norm_w,
+                    state->d_paged_k_pool_fp8, state->d_paged_v_pool_fp8,
+                    state->d_k_scales, state->d_v_scales, state->d_page_table,
+                    state->d_split_max, state->d_split_sum, state->d_split_accum,
+                    state->d_norm_buf,
+                    B, seq_len, 64, 128, tokens_per_split, N_splits);
+                fast_gqa_grouped_merge_kernel<<<grid_merge, block_merge, 0, state->stream>>>(
+                    state->d_split_max, state->d_split_sum, state->d_split_accum,
+                    state->d_qkv_gate_buf + 4096, state->d_norm_buf, B, N_splits);
+            }
         }
 
         // 4. Output Projection GEMM producing BF16 activations into d_qkv_gate_buf
@@ -1215,6 +1243,7 @@ void build_cuda_graph(Qwen35EngineState* state) {
 
     CHECK_CUDA(cudaStreamEndCapture(state->stream, &state->graph));
     CHECK_CUDA(cudaGraphInstantiate(&state->graph_exec, state->graph, nullptr, nullptr, 0));
+    state->graph_built = true;
 }
 
 // =============================================================================
@@ -1316,6 +1345,13 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
     int n_cand = state->mtp_lookahead_k + 1;
     int M = n_cand * B;
     int num_lm_blocks = (state->config.vocab_size + 127) / 128;
+
+    if (state->mtp_graph_built) {
+        CHECK_CUDA(cudaStreamSynchronize(state->stream));
+        CHECK_CUDA(cudaGraphExecDestroy(state->mtp_graph_exec));
+        CHECK_CUDA(cudaGraphDestroy(state->mtp_graph));
+        state->mtp_graph_built = false;
+    }
 
     CHECK_CUDA(cudaStreamBeginCapture(state->stream, cudaStreamCaptureModeGlobal));
 
@@ -1671,9 +1707,8 @@ void* qwen35_engine_init(const char* weight_path, int batch_size) {
     CHECK_CUDA(cudaMalloc(&state->d_mtp_accepted_tokens, (size_t)M_max * sizeof(int32_t)));
     CHECK_CUDA(cudaMalloc(&state->d_mtp_num_accepted, (size_t)B * sizeof(int)));
 
-    size_t cand_state_bytes = (size_t)5 * 24 * B * 32 * 128 * 128 * sizeof(__nv_fp8_e4m3);
-    CHECK_CUDA(cudaMalloc(&state->d_spec_cand_states, cand_state_bytes));
-    CHECK_CUDA(cudaMemset(state->d_spec_cand_states, 0, cand_state_bytes));
+    // Candidate recurrent states are computed and advanced in-place directly in registers (Campaign 13.1)
+    state->d_spec_cand_states = nullptr;
 
     size_t mtp_ws_bytes = (size_t)M_max * 24576 * sizeof(float) + (size_t)M_max * 24576 * sizeof(__nv_bfloat16) + (size_t)M_max * num_lm_blocks * sizeof(ArgmaxCandidate);
     CHECK_CUDA(cudaMalloc(&state->d_mtp_workspace, mtp_ws_bytes));
@@ -1720,7 +1755,7 @@ void* qwen35_engine_init(const char* weight_path, int batch_size) {
 
     // Split-KV FlashDecode Buffers for Long-Context Speculative MTP
     int max_splits = 16;
-    int max_m = 4 * B;
+    int max_m = 5 * B;
     CHECK_CUDA(cudaMalloc(&state->d_split_max, (size_t)max_m * 16 * max_splits * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&state->d_split_sum, (size_t)max_m * 16 * max_splits * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&state->d_split_accum, (size_t)max_m * 16 * max_splits * 256 * sizeof(float)));
@@ -1762,7 +1797,7 @@ void* qwen35_engine_init(const char* weight_path, int batch_size) {
                             MTP_MLP_GATE_UP_BYTES + MTP_MLP_DOWN_BYTES + MTP_RMSNORM_BYTES +
                             MTP_EMBED_TOKENS_BYTES;
     state->total_vram_bytes = static_weights + state_bytes + (2 * kv_pool_bytes) + workspace_bytes +
-                              ((size_t)B * max_pages * sizeof(int)) + cand_state_bytes + mtp_ws_bytes + conv_state_bytes +
+                              ((size_t)B * max_pages * sizeof(int)) + mtp_ws_bytes + conv_state_bytes +
                               (size_t)B * 248320 * sizeof(float) + (size_t)batch_size * 8192 * sizeof(int32_t) +
                               (32ULL * 1024 * 1024);
 
@@ -3004,17 +3039,165 @@ size_t qwen35_engine_get_vram_bytes(void* handle) {
     return state->total_vram_bytes;
 }
 
+// =============================================================================
+// Production Unified Dynamic Schedule Step
+// Automatically detects memory-bandwidth bound vs compute-bound regimes:
+// - Bandwidth-bound (B in {1,2,4,8}, and B=16 at S <= 2048): Runs speculative MTP
+//   with dynamically adjusted lookahead depth K*(B, S) for up to 4.0x speedup.
+// - Compute-bound (B >= 32, or B=16 at S >= 4096): Automatically disables MTP
+//   and executes standard autoregressive decode to achieve maximum throughput (up to 1,352.7 tok/s).
+// =============================================================================
+int qwen35_engine_step_production_dynamic(
+    void* handle,
+    const int32_t* h_token_ids,
+    int32_t* h_accepted_tokens,
+    int* h_num_accepted,
+    int current_seq_len)
+{
+    Qwen35EngineState* state = (Qwen35EngineState*)handle;
+    if (state == nullptr) return 0;
+    int B = state->config.batch_size;
+    int k_opt = get_dynamic_schedule_lookahead_k(B, current_seq_len);
+
+    if (k_opt == 0) {
+        // COMPUTE-BOUND REGIME: Speculation disabled -> Run standard autoregressive decode
+        if (state->max_seq_len != current_seq_len || !state->graph_built) {
+            state->max_seq_len = current_seq_len;
+            build_cuda_graph(state);
+        }
+
+        if (h_token_ids != nullptr) {
+            CHECK_CUDA(cudaMemcpyAsync(state->d_token_ids, h_token_ids, B * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, state->stream));
+        }
+
+        CHECK_CUDA(cudaGraphLaunch(state->graph_exec, state->stream));
+
+        if (h_accepted_tokens != nullptr) {
+            CHECK_CUDA(cudaMemcpyAsync(h_accepted_tokens, state->d_token_ids_out, B * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost, state->stream));
+        }
+
+        CHECK_CUDA(cudaStreamSynchronize(state->stream));
+
+        if (h_num_accepted != nullptr) {
+            for (int b = 0; b < B; ++b) {
+                h_num_accepted[b] = 1;
+            }
+        }
+        return B;
+    } else {
+        // MEMORY-BANDWIDTH BOUND REGIME: Speculative MTP with optimal K*(B, S)
+        if (state->mtp_lookahead_k != k_opt || state->max_seq_len != current_seq_len || !state->mtp_graph_built) {
+            state->mtp_lookahead_k = k_opt;
+            state->max_seq_len = current_seq_len;
+            if (state->mtp_graph_built) {
+                CHECK_CUDA(cudaStreamSynchronize(state->stream));
+                CHECK_CUDA(cudaGraphExecDestroy(state->mtp_graph_exec));
+                CHECK_CUDA(cudaGraphDestroy(state->mtp_graph));
+                state->mtp_graph_built = false;
+            }
+            build_mtp_cuda_graph(state);
+        }
+
+        return qwen35_forward_bare_metal_mtp_step(handle, h_token_ids, nullptr, h_accepted_tokens, h_num_accepted);
+    }
+}
+
+// Dynamic Schedule Benchmark Function
+float qwen35_engine_benchmark_dynamic_schedule_dual(
+    void* handle,
+    int seq_len,
+    int num_steps,
+    float* out_effective_tokens_per_step,
+    float* out_wall_ms,
+    int* out_k_used,
+    int* out_is_speculative)
+{
+    Qwen35EngineState* state = (Qwen35EngineState*)handle;
+    if (state == nullptr) return 0.0f;
+    int B = state->config.batch_size;
+    int k_opt = get_dynamic_schedule_lookahead_k(B, seq_len);
+
+    if (k_opt == 0) {
+        // Compute-Bound Regime: Speculation disabled -> Standard Autoregressive Decode
+        if (state->max_seq_len != seq_len || !state->graph_built) {
+            state->max_seq_len = seq_len;
+            build_cuda_graph(state);
+        }
+
+        cudaEvent_t start, stop;
+        CHECK_CUDA(cudaEventCreate(&start));
+        CHECK_CUDA(cudaEventCreate(&stop));
+
+        // Warmup
+        for (int i = 0; i < 3; ++i) {
+            CHECK_CUDA(cudaGraphLaunch(state->graph_exec, state->stream));
+        }
+        CHECK_CUDA(cudaStreamSynchronize(state->stream));
+
+        auto t0 = std::chrono::high_resolution_clock::now();
+        CHECK_CUDA(cudaEventRecord(start, state->stream));
+        for (int i = 0; i < num_steps; ++i) {
+            CHECK_CUDA(cudaGraphLaunch(state->graph_exec, state->stream));
+        }
+        CHECK_CUDA(cudaEventRecord(stop, state->stream));
+        CHECK_CUDA(cudaEventSynchronize(stop));
+        auto t1 = std::chrono::high_resolution_clock::now();
+
+        float total_ms = 0.0f;
+        CHECK_CUDA(cudaEventElapsedTime(&total_ms, start, stop));
+        CHECK_CUDA(cudaEventDestroy(start));
+        CHECK_CUDA(cudaEventDestroy(stop));
+
+        if (out_wall_ms != nullptr) {
+            double wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            *out_wall_ms = (float)(wall_ms / (double)num_steps);
+        }
+        if (out_effective_tokens_per_step != nullptr) {
+            *out_effective_tokens_per_step = (float)B;
+        }
+        if (out_k_used != nullptr) *out_k_used = 0;
+        if (out_is_speculative != nullptr) *out_is_speculative = 0;
+
+        return total_ms / num_steps;
+    } else {
+        // Memory-Bandwidth Bound Regime: Speculative MTP with optimal K
+        if (state->mtp_lookahead_k != k_opt || state->max_seq_len != seq_len || !state->mtp_graph_built) {
+            state->mtp_lookahead_k = k_opt;
+            state->max_seq_len = seq_len;
+            if (state->mtp_graph_built) {
+                CHECK_CUDA(cudaStreamSynchronize(state->stream));
+                CHECK_CUDA(cudaGraphExecDestroy(state->mtp_graph_exec));
+                CHECK_CUDA(cudaGraphDestroy(state->mtp_graph));
+                state->mtp_graph_built = false;
+            }
+            build_mtp_cuda_graph(state);
+        }
+
+        float lat = qwen35_engine_benchmark_mtp_verify_at_context_dual(handle, seq_len, num_steps, out_effective_tokens_per_step, out_wall_ms);
+        if (out_k_used != nullptr) *out_k_used = k_opt;
+        if (out_is_speculative != nullptr) *out_is_speculative = 1;
+
+        return lat;
+    }
+}
+
 void qwen35_engine_destroy(void* handle) {
     Qwen35EngineState* state = (Qwen35EngineState*)handle;
     if (state->stream) {
         CHECK_CUDA(cudaStreamSynchronize(state->stream));
     }
     if (!state->is_sweep) {
-        CHECK_CUDA(cudaGraphExecDestroy(state->graph_exec));
-        CHECK_CUDA(cudaGraphDestroy(state->graph));
+        if (state->graph_built) {
+            CHECK_CUDA(cudaGraphExecDestroy(state->graph_exec));
+            CHECK_CUDA(cudaGraphDestroy(state->graph));
+            state->graph_built = false;
+        }
         if (state->mtp_graph_built) {
             CHECK_CUDA(cudaGraphExecDestroy(state->mtp_graph_exec));
             CHECK_CUDA(cudaGraphDestroy(state->mtp_graph));
+            state->mtp_graph_built = false;
         }
         CHECK_CUDA(cudaFree(state->d_mtp_draft_tokens));
         CHECK_CUDA(cudaFree(state->d_mtp_verify_batch));

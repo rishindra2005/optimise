@@ -52,6 +52,7 @@ High-performance, bare-metal CUDA inference engine and micro-benchmarking suite 
   - `test_kernel_fast.cu` & `test_lm_head.cu`: Fast micro-tests for kernel latency and LM head throughput.
   - `profile_engine_breakdown.cu`: Isolated component-by-component profiling breakdown.
 - **3D Bottleneck & Speculative Profiling Suite**:
+  - `run_production_dynamic_schedule_36point_matrix.py`: Production dynamic schedule matrix evaluating bandwidth-bound vs compute-bound hardware regimes across 36 points.
   - `run_36point_speculative_matrix.py` & `run_real_batch_benchmark.py`: Real-token stream matrix benchmarks.
   - `gpu_bottleneck_3d_viz.html`: Interactive 3D visualization of hardware bottlenecks across batch sizes and context lengths.
   - `run_comprehensive_gpu_sweep.py` & `full_3d_experiment.py`: Automated grid-search profiling scripts.

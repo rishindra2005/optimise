@@ -1847,13 +1847,13 @@ __global__ void fast_gqa_grouped_merge_kernel(
 #define GET_ADAPTIVE_SPLIT_KV_SPLITS_DEFINED
 // Adaptive dynamic split-kv scaling formula
 inline int get_adaptive_split_kv_splits(int B, int seq_len) {
-    if (seq_len <= 1024) {
+    if (seq_len <= 128) {
         return 1;
     }
-    if (B == 1) {
-        return 16;
+    if (B <= 2) {
+        return (seq_len <= 512) ? 8 : 16;
     } else if (B <= 4) {
-        return 8;
+        return (seq_len <= 512) ? 4 : 8;
     } else if (B <= 16) {
         return (seq_len >= 8192) ? 8 : 4;
     } else { // B == 32
