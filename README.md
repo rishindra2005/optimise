@@ -14,7 +14,7 @@ High-performance, bare-metal CUDA inference engine and micro-benchmarking suite 
   - **Standard Autoregressive Decode**: 1,254.72 tok/s at $B=32$ (25.50 ms latency) and 896.87 tok/s at $B=16$ (17.84 ms latency).
   - Single-user $B=1$ decode: 58.88 tok/s standard / 175.76 tok/s MTP (4.06x vs Ollama).
   - **Chunked Prefill**: 72,471 tok/s @ $B=32$, $S=8192$ using Tensor Core `mma.sync`.
-  - Detailed telemetry and hardware audit reports: [`bare_metal_cuda_engine_benchmark_report.md`](file:///home/rishi/Desktop/tmp/optimise/benchmarks/bare_metal_cuda_engine_benchmark_report.md), [`speculative_decode_acceptance_report.md`](file:///home/rishi/Desktop/tmp/optimise/benchmarks/speculative_decode_acceptance_report.md), [`CAMPAIGN_9_SHARED_BOARD.md`](file:///home/rishi/Desktop/tmp/optimise/CAMPAIGN_9_SHARED_BOARD.md), [`CAMPAIGN_10_SHARED_BOARD.md`](file:///home/rishi/Desktop/tmp/optimise/CAMPAIGN_10_SHARED_BOARD.md) & [`CAMPAIGN_11_SHARED_BOARD.md`](file:///home/rishi/Desktop/tmp/optimise/CAMPAIGN_11_SHARED_BOARD.md).
+  - Detailed telemetry and hardware audit reports: [`bare_metal_cuda_engine_benchmark_report.md`](file:///home/rishi/Desktop/tmp/optimise/benchmarks/bare_metal_cuda_engine_benchmark_report.md), [`speculative_decode_acceptance_report.md`](file:///home/rishi/Desktop/tmp/optimise/benchmarks/speculative_decode_acceptance_report.md), [`CAMPAIGN_9_SHARED_BOARD.md`](file:///home/rishi/Desktop/tmp/optimise/CAMPAIGN_9_SHARED_BOARD.md), [`CAMPAIGN_10_SHARED_BOARD.md`](file:///home/rishi/Desktop/tmp/optimise/CAMPAIGN_10_SHARED_BOARD.md), [`CAMPAIGN_11_SHARED_BOARD.md`](file:///home/rishi/Desktop/tmp/optimise/CAMPAIGN_11_SHARED_BOARD.md) & [`CAMPAIGN_12_SHARED_BOARD.md`](file:///home/rishi/Desktop/tmp/optimise/CAMPAIGN_12_SHARED_BOARD.md).
 - **Custom sm_89 Tensor Core & Micro-benchmarks**:
   - `bench_fused_gated_deltanet`: Fused SSM / DeltaNet recurrent state update kernel.
   - `bench_fused_gqa_gate_paged`: Flash-decoding styled fused Grouped Query Attention with paged KV-cache and FP8 dequantization.
@@ -28,6 +28,11 @@ High-performance, bare-metal CUDA inference engine and micro-benchmarking suite 
   - `bench_prefill_and_long_context`: Chunked prefill & long-context Flash-Decoding benchmark.
   - `bench_w4a16_dynamic_and_prefill`: Dynamic batch/seq-len W4A16 GEMM with stream-K tile decomposition.
 - **Repacking & Optimization Tools (`tools/`)**:
+  - `generate_mtp_w4a16_bin.py`: Synthesizes and binary-packs ~172 MB MTP weights file (`mtp_w4a16.bin`).
+  - `bench_long_context_mtp.cu`: Long-context ($S=128..8192$) speculative MTP benchmark with dynamic Split-KV.
+  - `profile_mtp_breakdown.cu` & `profile_mtp_components_b16.cu`: Isolated MTP component latency breakdown.
+  - `test_bare_metal_mtp_step.py`: Standalone Python verification of bare-metal MTP step execution.
+  - `test_gemm_mtp_64.cu` & `test_new_m64_gemm.cu`: Single-stream $M=64/128$ GEMM weight-reuse verification.
   - `verify_mtp_bit_exactness.cu`: 100% oracle greedy equivalence, causal Conv1D chaining, and state-commit verification.
   - `test_ngram_engine.cu`: Multi-order suffix N-gram predictor with sequential in-SMEM chaining.
   - `test_mtp_layer.cu`: Dedicated HF MTP draft block / Layer-31 weight-tied evaluation harness.

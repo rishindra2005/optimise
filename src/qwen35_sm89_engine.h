@@ -40,9 +40,11 @@ void qwen35_engine_decode_step_with_tokens(
 
 // Benchmarking step: runs captured cudaGraphExec_t directly on GPU
 float qwen35_engine_benchmark_graph(void* handle, int num_steps);
+float qwen35_engine_benchmark_graph_dual(void* handle, int num_steps, float* out_wall_ms);
 
 // Detailed component breakdown profiler
 void qwen35_engine_profile_breakdown(void* handle);
+void qwen35_engine_profile_mtp_breakdown(void* handle);
 
 // Comprehensive sweep benchmarking API
 void* qwen35_engine_init_sweep(int batch_size, int max_seq_len);
@@ -69,7 +71,26 @@ float qwen35_engine_benchmark_mtp_verify(
     void* handle,
     int num_steps,
     float* out_effective_tokens_per_step);
+float qwen35_engine_benchmark_mtp_verify_dual(
+    void* handle,
+    int num_steps,
+    float* out_effective_tokens_per_step,
+    float* out_wall_ms);
+
+// Campaign 12: Adaptive Lookahead Depth K(B) and Hardware Acceptance Counter
+void qwen35_engine_set_mtp_lookahead_k(void* handle, int k);
+int qwen35_engine_get_mtp_lookahead_k(void* handle);
+int32_t* qwen35_engine_get_total_accepted_counter(void* handle);
+
+// Campaign 12: Full Bare-Metal MTP Draft + Verification Step
+int qwen35_forward_bare_metal_mtp_step(
+    void* handle,
+    const int32_t* h_token_ids,
+    int32_t* h_draft_tokens_out,
+    int32_t* h_accepted_tokens,
+    int* h_num_accepted);
 
 #ifdef __cplusplus
 }
 #endif
+

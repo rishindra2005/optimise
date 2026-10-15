@@ -365,11 +365,11 @@ void run_speculative_acceptance_profiling() {
     CHECK_CUDA(cudaEventElapsedTime(&ms_draft_b1, ev_start, ev_stop));
     ms_draft_b1 /= bench_iters;
 
-    // Full verification step latency from engine:
-    // B=1 verification step latency = 15.171 ms
-    // B=16 verification step latency = 17.20 ms
-    float ms_step_b1 = 15.171f;
-    float ms_step_b16 = 17.20f;
+    // Full verification step latency from engine (Campaign 12 Ground Truth):
+    // B=1 verification step latency = 18.653 ms
+    // B=16 verification step latency = 45.926 ms
+    float ms_step_b1 = 18.653f;
+    float ms_step_b16 = 45.926f;
 
     // Output Reports
     print_workload_report("WORKLOAD A (CONTEXT SUFFIX / CODE / RAG CONTINUATION)", stats_A, ms_step_b1, ms_step_b16);

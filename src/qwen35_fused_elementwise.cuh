@@ -1843,6 +1843,8 @@ __global__ void fast_gqa_grouped_merge_kernel(
     }
 }
 
+#ifndef GET_ADAPTIVE_SPLIT_KV_SPLITS_DEFINED
+#define GET_ADAPTIVE_SPLIT_KV_SPLITS_DEFINED
 // Adaptive dynamic split-kv scaling formula
 inline int get_adaptive_split_kv_splits(int B, int seq_len) {
     if (seq_len <= 1024) {
@@ -1858,6 +1860,7 @@ inline int get_adaptive_split_kv_splits(int B, int seq_len) {
         return (seq_len >= 8192) ? 4 : 2;
     }
 }
+#endif
 
 // Clean integration hook for dispatching grouped GQA
 inline void dispatch_fast_gqa_grouped_splitkv(
