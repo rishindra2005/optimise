@@ -343,6 +343,48 @@ void test_gqa_causal_mask_and_rope() {
         exit(1);
     }
 
+    // Run 3: Verify dynamic n_cand support (n_cand = 2, K=1)
+    CHECK_CUDA(cudaMemset(d_attn_out, 0, M * 16 * 256 * sizeof(__nv_bfloat16)));
+    fast_gqa_mtp_verify_kernel<<<dim3(4, 1, B), 128>>>(
+        d_q, d_k_cand, d_v_cand, d_gate, d_q_norm,
+        d_paged_k, d_paged_v, d_k_scales, d_v_scales, d_page_table,
+        d_attn_out, B, seq_len, 64,
+        nullptr, nullptr, nullptr, 2);
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> h_out_k1(M * 16 * 256);
+    CHECK_CUDA(cudaMemcpy(h_out_k1.data(), d_attn_out, M * 16 * 256 * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+    float max_diff_k1 = 0.0f;
+    for (int i = 0; i < 16 * 256; ++i) {
+        float v1 = __bfloat162float(h_out1[i]);
+        float v2 = __bfloat162float(h_out_k1[i]);
+        float diff = fabsf(v1 - v2);
+        if (diff > max_diff_k1) max_diff_k1 = diff;
+    }
+    printf("  Dynamic n_cand=2 (K=1) Bit-Exactness:\n");
+    printf("  Max Absolute Difference for m=0: %.6e\n", max_diff_k1);
+    if (max_diff_k1 == 0.0f) {
+        printf("  [PASS] Runtime n_cand=2 (K=1) matches full verification bit-for-bit!\n");
+    } else {
+        printf("  [FAIL] n_cand=2 mismatch: max_diff = %f\n", max_diff_k1);
+        exit(1);
+    }
+
+    // Verify candidates m >= 2 were NOT written in n_cand = 2
+    int unwritten_violations = 0;
+    for (int i = 2 * 16 * 256; i < 4 * 16 * 256; ++i) {
+        if (__bfloat162float(h_out_k1[i]) != 0.0f) {
+            unwritten_violations++;
+        }
+    }
+    if (unwritten_violations == 0) {
+        printf("  [PASS] Inactive candidates (m >= 2) untouched in DRAM for n_cand=2!\n");
+    } else {
+        printf("  [FAIL] Inactive candidates overwritten: %d elements\n", unwritten_violations);
+        exit(1);
+    }
+
     CHECK_CUDA(cudaFree(d_q));
     CHECK_CUDA(cudaFree(d_k_cand));
     CHECK_CUDA(cudaFree(d_v_cand));

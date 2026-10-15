@@ -82,6 +82,13 @@ void qwen35_engine_set_mtp_lookahead_k(void* handle, int k);
 int qwen35_engine_get_mtp_lookahead_k(void* handle);
 int32_t* qwen35_engine_get_total_accepted_counter(void* handle);
 
+static inline int get_default_adaptive_lookahead_k(int B) {
+    if (B <= 4) return 3;
+    if (B == 8) return 2;
+    if (B == 16) return 3;
+    return 1; // B >= 32
+}
+
 // Campaign 12: Full Bare-Metal MTP Draft + Verification Step
 int qwen35_forward_bare_metal_mtp_step(
     void* handle,
@@ -89,6 +96,20 @@ int qwen35_forward_bare_metal_mtp_step(
     int32_t* h_draft_tokens_out,
     int32_t* h_accepted_tokens,
     int* h_num_accepted);
+
+// Campaign 13: Ground-Truth Realistic Workload & Context-Aware Benchmarking
+#define WORKLOAD_DEFAULT 0
+#define WORKLOAD_REAL_CODE_RAG 1
+#define WORKLOAD_REAL_NOVEL_TEXT 2
+
+void qwen35_engine_set_benchmark_workload(void* handle, int workload_id);
+
+float qwen35_engine_benchmark_mtp_verify_at_context_dual(
+    void* handle,
+    int seq_len,
+    int num_steps,
+    float* out_effective_tokens_per_step,
+    float* out_wall_ms);
 
 #ifdef __cplusplus
 }

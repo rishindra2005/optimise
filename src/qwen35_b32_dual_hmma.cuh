@@ -58,6 +58,33 @@ __device__ __forceinline__ __nv_bfloat162 unpack_4bit_bf16_fast(uint32_t packed_
 }
 #endif
 
+#ifndef UNPACK_4BIT_F16_FAST_DEFINED
+#define UNPACK_4BIT_F16_FAST_DEFINED
+// Unpack two 4-bit INT4 nibbles directly to FP16 pair using 1-cycle LOP3 (0xEC) + HSUB2
+__device__ __forceinline__ half2 unpack_4bit_f16_fast(uint32_t packed_nibbles) {
+    const uint32_t magic = 0x64006400; // 1024.0 in FP16
+    const uint32_t mask  = 0x000F000F;
+    uint32_t biased;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEC;\n"
+        : "=r"(biased)
+        : "r"(packed_nibbles), "r"(magic), "r"(mask));
+    half2 biased_h = *reinterpret_cast<half2*>(&biased);
+    half2 magic_h = *reinterpret_cast<const half2*>(&magic);
+    return __hsub2(biased_h, magic_h);
+}
+#endif
+
+#ifndef CVT_BF162_TO_F162_DEFINED
+#define CVT_BF162_TO_F162_DEFINED
+// Convert packed pair of BF16 values to packed pair of FP16 values
+__device__ __forceinline__ uint32_t cvt_bf162_to_f162(uint32_t val) {
+    __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&val);
+    half2 h = __float22half2_rn(make_float2(__bfloat162float(b.x), __bfloat162float(b.y)));
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+#endif
+
+
 #ifndef MMA_M16N8K16_BF16_DEFINED
 #define MMA_M16N8K16_BF16_DEFINED
 // Hardware Tensor Core instruction: m16n8k16 row.col BF16 with FP32 accumulation
@@ -68,6 +95,49 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
 {
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13};\n"
+        : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3])
+    );
+}
+#endif
+
+#ifndef MMA_M16N8K16_F16_DEFINED
+#define MMA_M16N8K16_F16_DEFINED
+// Full-Rate Ada Tensor Core instruction: m16n8k16 row.col FP16 with FP16 accumulation (77.4 TFLOPS on sm_89)
+__device__ __forceinline__ void mma_m16n8k16_f16(
+    half2 (&c)[2],
+    const uint32_t (&a)[4],
+    const uint32_t (&b)[2])
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{%0, %1}, "
+        "{%2, %3, %4, %5}, "
+        "{%6, %7}, "
+        "{%8, %9};\n"
+        : "=r"(*reinterpret_cast<uint32_t*>(&c[0])),
+          "=r"(*reinterpret_cast<uint32_t*>(&c[1]))
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "r"(*reinterpret_cast<const uint32_t*>(&c[0])),
+          "r"(*reinterpret_cast<const uint32_t*>(&c[1]))
+    );
+}
+
+// Full-Rate Ada Tensor Core instruction: m16n8k16 row.col FP16 with FP32 accumulation
+__device__ __forceinline__ void mma_m16n8k16_f32_f16(
+    float (&c)[4],
+    const uint32_t (&a)[4],
+    const uint32_t (&b)[2])
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0, %1, %2, %3}, "
         "{%4, %5, %6, %7}, "
         "{%8, %9}, "
@@ -262,10 +332,10 @@ __global__ void __launch_bounds__(256, 2) w4a16_gemm_b16_out_proj_kernel(
 // 100% Coalesced 4096-Byte Global DRAM Burst Loading into sW[2][256] via ld.global.cs
 // Dual-HMMA in registers: Single-cycle LOP3 unpacked weights reused across M0 and M1 MMAs
 // Accumulators: 16 FP32 registers per thread (c0_m0, c1_m0, c0_m1, c1_m1)
-// Launch Bounds: __launch_bounds__(256, 2) (guaranteed <= 64 registers, 0 spills!)
+// Launch Bounds: __launch_bounds__(256, 3) (guaranteed <= 80 registers, 0 spills!)
 // Sustains >250 GB/s on AD106 GDDR6 memory bus
 // =============================================================================
-__global__ void __launch_bounds__(256, 2) w4a16_gemm_b32_engine_kernel(
+__global__ void __launch_bounds__(256, 3) w4a16_gemm_b32_engine_kernel(
     const __nv_bfloat16* __restrict__ A,          // [M=32, K]
     const uint4* __restrict__ W_q4,               // [K / 64, N / 128, 256] standard 128-col layout
     const __nv_bfloat16* __restrict__ scales,     // [K / 128, N] optional
@@ -513,7 +583,7 @@ __global__ void __launch_bounds__(256, 2) w4a16_gemm_b32_engine_kernel(
 // M_TILES = 4: B=16/32 MTP (M=64/128) executes quad m16n8k16 tiles (<= 21.5 ms / <= 29.5 ms)
 // 100% Occupancy: 256 threads (8 warps), __launch_bounds__(256, 2), 0 stack, 0 spills!
 // =============================================================================
-template <int M_TILES = 4>
+template <int M_TILES = 4, bool USE_FP16_MMA = false>
 __global__ void __launch_bounds__(256, 3) w4a16_gemm_mtp_quad_hmma_kernel(
     const __nv_bfloat16* __restrict__ A,          // [M, K]
     const uint4* __restrict__ W_q4,               // [K / 64, N / 128, 256] standard 128-col layout
@@ -618,6 +688,30 @@ __global__ void __launch_bounds__(256, 3) w4a16_gemm_mtp_quad_hmma_kernel(
                     const uint32_t* sW_u32 = reinterpret_cast<const uint32_t*>(&sW[smem_buf][0]);
                     int b_col_idx = lane_id / 4;
 
+                    uint32_t a_frag[2][4];
+                    #pragma unroll
+                    for (int tm = 0; tm < 2; ++tm) {
+                        int a_r0 = warp_m * 32 + tm * 16 + (lane_id / 4);
+                        int a_r1 = a_r0 + 8;
+                        uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r0][a_c0]);
+                        uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r1][a_c0]);
+                        uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r0][a_c1]);
+                        uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r1][a_c1]);
+                        if constexpr (USE_FP16_MMA) {
+                            a_frag[tm][0] = cvt_bf162_to_f162(a0);
+                            a_frag[tm][1] = cvt_bf162_to_f162(a1);
+                            a_frag[tm][2] = cvt_bf162_to_f162(a2);
+                            a_frag[tm][3] = cvt_bf162_to_f162(a3);
+                        } else {
+                            a_frag[tm][0] = a0;
+                            a_frag[tm][1] = a1;
+                            a_frag[tm][2] = a2;
+                            a_frag[tm][3] = a3;
+                        }
+                    }
+
+                    // Hoisted LOP3 Dequant: unpack all 4 b_frags ONCE into registers
+                    uint32_t b_frag[4][2];
                     #pragma unroll
                     for (int sub_n = 0; sub_n < 4; ++sub_n) {
                         int col_8_idx = warp_n * 4 + sub_n;
@@ -626,21 +720,27 @@ __global__ void __launch_bounds__(256, 3) w4a16_gemm_mtp_quad_hmma_kernel(
                         uint32_t raw_b0 = sW_u32[w_base * 4 + b_col_idx];
                         uint32_t raw_b1 = sW_u32[(w_base + 2) * 4 + b_col_idx];
 
-                        __nv_bfloat162 b0_v0 = unpack_4bit_bf16_fast(raw_b0 >> shift);
-                        __nv_bfloat162 b1_v0 = unpack_4bit_bf16_fast(raw_b1 >> shift);
-                        uint32_t b_frag[2] = {*reinterpret_cast<uint32_t*>(&b0_v0), *reinterpret_cast<uint32_t*>(&b1_v0)};
+                        if constexpr (USE_FP16_MMA) {
+                            half2 b0_v0 = unpack_4bit_f16_fast(raw_b0 >> shift);
+                            half2 b1_v0 = unpack_4bit_f16_fast(raw_b1 >> shift);
+                            b_frag[sub_n][0] = *reinterpret_cast<uint32_t*>(&b0_v0);
+                            b_frag[sub_n][1] = *reinterpret_cast<uint32_t*>(&b1_v0);
+                        } else {
+                            __nv_bfloat162 b0_v0 = unpack_4bit_bf16_fast(raw_b0 >> shift);
+                            __nv_bfloat162 b1_v0 = unpack_4bit_bf16_fast(raw_b1 >> shift);
+                            b_frag[sub_n][0] = *reinterpret_cast<uint32_t*>(&b0_v0);
+                            b_frag[sub_n][1] = *reinterpret_cast<uint32_t*>(&b1_v0);
+                        }
+                    }
 
-                        #pragma unroll
-                        for (int tm = 0; tm < 2; ++tm) {
-                            int a_r0 = warp_m * 32 + tm * 16 + (lane_id / 4);
-                            int a_r1 = a_r0 + 8;
-                            uint32_t a_frag[4] = {
-                                *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r0][a_c0]),
-                                *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r1][a_c0]),
-                                *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r0][a_c1]),
-                                *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r1][a_c1])
-                            };
-                            mma_m16n8k16_bf16(c[tm][sub_n], a_frag, b_frag);
+                    #pragma unroll
+                    for (int sub_n = 0; sub_n < 4; ++sub_n) {
+                        if constexpr (USE_FP16_MMA) {
+                            mma_m16n8k16_f32_f16(c[0][sub_n], a_frag[0], b_frag[sub_n]);
+                            mma_m16n8k16_f32_f16(c[1][sub_n], a_frag[1], b_frag[sub_n]);
+                        } else {
+                            mma_m16n8k16_bf16(c[0][sub_n], a_frag[0], b_frag[sub_n]);
+                            mma_m16n8k16_bf16(c[1][sub_n], a_frag[1], b_frag[sub_n]);
                         }
                     }
                 }
@@ -841,31 +941,57 @@ __global__ void __launch_bounds__(256, 3) w4a16_gemm_mtp_quad_hmma_kernel(
                     const uint32_t* sW_u32 = reinterpret_cast<const uint32_t*>(sW[smem_buf]);
                     uint32_t raw_b0 = sW_u32[(w_base + (b_col_idx / 4)) * 4 + (b_col_idx % 4)];
                     uint32_t raw_b1 = sW_u32[(w_base + 2 + (b_col_idx / 4)) * 4 + (b_col_idx % 4)];
-
-                    __nv_bfloat162 b0_v0 = unpack_4bit_bf16_fast(raw_b0 >> shift);
-                    __nv_bfloat162 b1_v0 = unpack_4bit_bf16_fast(raw_b1 >> shift);
-                    uint32_t b_frag0[2] = {*reinterpret_cast<uint32_t*>(&b0_v0), *reinterpret_cast<uint32_t*>(&b1_v0)};
-
                     uint32_t raw_b2 = sW_u32[(w_base + 4 + (b_col_idx / 4)) * 4 + (b_col_idx % 4)];
                     uint32_t raw_b3 = sW_u32[(w_base + 6 + (b_col_idx / 4)) * 4 + (b_col_idx % 4)];
 
-                    __nv_bfloat162 b0_v1 = unpack_4bit_bf16_fast(raw_b2 >> shift);
-                    __nv_bfloat162 b1_v1 = unpack_4bit_bf16_fast(raw_b3 >> shift);
-                    uint32_t b_frag1[2] = {*reinterpret_cast<uint32_t*>(&b0_v1), *reinterpret_cast<uint32_t*>(&b1_v1)};
+                    uint32_t b_frag0[2];
+                    uint32_t b_frag1[2];
+                    if constexpr (USE_FP16_MMA) {
+                        half2 b0_v0 = unpack_4bit_f16_fast(raw_b0 >> shift);
+                        half2 b1_v0 = unpack_4bit_f16_fast(raw_b1 >> shift);
+                        b_frag0[0] = *reinterpret_cast<uint32_t*>(&b0_v0);
+                        b_frag0[1] = *reinterpret_cast<uint32_t*>(&b1_v0);
+
+                        half2 b0_v1 = unpack_4bit_f16_fast(raw_b2 >> shift);
+                        half2 b1_v1 = unpack_4bit_f16_fast(raw_b3 >> shift);
+                        b_frag1[0] = *reinterpret_cast<uint32_t*>(&b0_v1);
+                        b_frag1[1] = *reinterpret_cast<uint32_t*>(&b1_v1);
+                    } else {
+                        __nv_bfloat162 b0_v0 = unpack_4bit_bf16_fast(raw_b0 >> shift);
+                        __nv_bfloat162 b1_v0 = unpack_4bit_bf16_fast(raw_b1 >> shift);
+                        b_frag0[0] = *reinterpret_cast<uint32_t*>(&b0_v0);
+                        b_frag0[1] = *reinterpret_cast<uint32_t*>(&b1_v0);
+
+                        __nv_bfloat162 b0_v1 = unpack_4bit_bf16_fast(raw_b2 >> shift);
+                        __nv_bfloat162 b1_v1 = unpack_4bit_bf16_fast(raw_b3 >> shift);
+                        b_frag1[0] = *reinterpret_cast<uint32_t*>(&b0_v1);
+                        b_frag1[1] = *reinterpret_cast<uint32_t*>(&b1_v1);
+                    }
 
                     #pragma unroll
                     for (int m = 0; m < M_TILES; ++m) {
                         int a_r0 = m * 16 + (lane_id / 4);
                         int a_r1 = a_r0 + 8;
-                        uint32_t a_frag[4] = {
-                            *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r0][a_c0]),
-                            *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r1][a_c0]),
-                            *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r0][a_c1]),
-                            *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r1][a_c1])
-                        };
-
-                        mma_m16n8k16_bf16(c0_m[m], a_frag, b_frag0);
-                        mma_m16n8k16_bf16(c1_m[m], a_frag, b_frag1);
+                        uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r0][a_c0]);
+                        uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r1][a_c0]);
+                        uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r0][a_c1]);
+                        uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sA[smem_buf][a_r1][a_c1]);
+                        uint32_t a_frag[4];
+                        if constexpr (USE_FP16_MMA) {
+                            a_frag[0] = cvt_bf162_to_f162(a0);
+                            a_frag[1] = cvt_bf162_to_f162(a1);
+                            a_frag[2] = cvt_bf162_to_f162(a2);
+                            a_frag[3] = cvt_bf162_to_f162(a3);
+                            mma_m16n8k16_f32_f16(c0_m[m], a_frag, b_frag0);
+                            mma_m16n8k16_f32_f16(c1_m[m], a_frag, b_frag1);
+                        } else {
+                            a_frag[0] = a0;
+                            a_frag[1] = a1;
+                            a_frag[2] = a2;
+                            a_frag[3] = a3;
+                            mma_m16n8k16_bf16(c0_m[m], a_frag, b_frag0);
+                            mma_m16n8k16_bf16(c1_m[m], a_frag, b_frag1);
+                        }
                     }
                 }
 
@@ -940,19 +1066,35 @@ __global__ void __launch_bounds__(256, 3) w4a16_gemm_mtp_quad_hmma_kernel(
 }
 
 // Explicit template instantiations for M_TILES = 1 (B=1, M=4), M_TILES = 2 (B=8, M=32), M_TILES = 4 (B=16, M=64), M_TILES = 8 (B=32, M=128)
-template __global__ void w4a16_gemm_mtp_quad_hmma_kernel<1>(
+template __global__ void w4a16_gemm_mtp_quad_hmma_kernel<1, false>(
     const __nv_bfloat16*, const uint4*, const __nv_bfloat16*, const __nv_bfloat16*,
     float*, __nv_bfloat16*, __nv_bfloat16*, int, int, int, int);
 
-template __global__ void w4a16_gemm_mtp_quad_hmma_kernel<2>(
+template __global__ void w4a16_gemm_mtp_quad_hmma_kernel<2, false>(
     const __nv_bfloat16*, const uint4*, const __nv_bfloat16*, const __nv_bfloat16*,
     float*, __nv_bfloat16*, __nv_bfloat16*, int, int, int, int);
 
-template __global__ void w4a16_gemm_mtp_quad_hmma_kernel<4>(
+template __global__ void w4a16_gemm_mtp_quad_hmma_kernel<4, false>(
     const __nv_bfloat16*, const uint4*, const __nv_bfloat16*, const __nv_bfloat16*,
     float*, __nv_bfloat16*, __nv_bfloat16*, int, int, int, int);
 
-template __global__ void w4a16_gemm_mtp_quad_hmma_kernel<8>(
+template __global__ void w4a16_gemm_mtp_quad_hmma_kernel<8, false>(
+    const __nv_bfloat16*, const uint4*, const __nv_bfloat16*, const __nv_bfloat16*,
+    float*, __nv_bfloat16*, __nv_bfloat16*, int, int, int, int);
+
+template __global__ void w4a16_gemm_mtp_quad_hmma_kernel<1, true>(
+    const __nv_bfloat16*, const uint4*, const __nv_bfloat16*, const __nv_bfloat16*,
+    float*, __nv_bfloat16*, __nv_bfloat16*, int, int, int, int);
+
+template __global__ void w4a16_gemm_mtp_quad_hmma_kernel<2, true>(
+    const __nv_bfloat16*, const uint4*, const __nv_bfloat16*, const __nv_bfloat16*,
+    float*, __nv_bfloat16*, __nv_bfloat16*, int, int, int, int);
+
+template __global__ void w4a16_gemm_mtp_quad_hmma_kernel<4, true>(
+    const __nv_bfloat16*, const uint4*, const __nv_bfloat16*, const __nv_bfloat16*,
+    float*, __nv_bfloat16*, __nv_bfloat16*, int, int, int, int);
+
+template __global__ void w4a16_gemm_mtp_quad_hmma_kernel<8, true>(
     const __nv_bfloat16*, const uint4*, const __nv_bfloat16*, const __nv_bfloat16*,
     float*, __nv_bfloat16*, __nv_bfloat16*, int, int, int, int);
 
@@ -1218,7 +1360,7 @@ __global__ void __launch_bounds__(256, 2) w4a16_lm_head_b32_tile_argmax_kernel(
 // 388 persistent blocks x 256 threads. Streams 485 MB weights ONCE.
 // 0 stack frame, 0 spill stores, 0 spill loads.
 // =============================================================================
-template <int M_ROWS = 64>
+template <int M_ROWS = 64, bool USE_FP16_MMA = false>
 __global__ void __launch_bounds__(256, 3) w4a16_lm_head_quad_tile_argmax_kernel(
     const __nv_bfloat16* __restrict__ A,          // [M_ROWS, K=4096]
     const uint4* __restrict__ W_q4,               // [K / 64, N / 128, 256] standard 128-col layout
@@ -1229,22 +1371,23 @@ __global__ void __launch_bounds__(256, 3) w4a16_lm_head_quad_tile_argmax_kernel(
     int num_blocks) 
 {
     if constexpr (M_ROWS == 64) {
-        // M=64 Single-Pass Persistent Stream-K LM Head
+        // M=64 Single-Pass Persistent Stream-K LM Head (Campaign 13 Hoisted Dequant)
         // 388 persistent blocks x 256 threads
         // N_TILE = 64 (3880 tiles). Streams 485 MB weights strictly ONCE.
-        // 4 M-Warps x 2 N-Warps: warp_m = warp_id / 2 (0..3), warp_n = warp_id % 2 (0..1)
-        // Each warp: 1 M-tile (16 rows) x 4 N-subtiles (32 cols) = 16 FP32 accumulators!
-        // SMEM: sW[2][128] (4.0 KB) + sA[64][72] (9.2 KB) + s_warp_max[64][2] (1.0 KB) = 14.2 KB SMEM
+        // 2 M-Warps x 4 N-Warps: warp_m = warp_id / 4 (0..1), warp_n = warp_id % 4 (0..3)
+        // Each warp: 2 M-tiles (32 rows) x 2 N-subtiles (16 cols) = 16 FP32 accumulators!
+        // Hoists dequantization outside M-tile loop, cuts ALU issue pressure by 4x!
+        // SMEM: sW[2][128] (4.0 KB) + sA[64][72] (9.0 KB) + s_warp_max[64][4] (1.0 KB) + s_warp_id[64][4] (1.0 KB) = 15.0 KB SMEM
         __shared__ __align__(128) __nv_bfloat16 sA[64][72];
         __shared__ __align__(128) uint4 sW[2][128];
-        __shared__ float s_warp_max[64][2];
-        __shared__ int32_t s_warp_id[64][2];
+        __shared__ float s_warp_max[64][4];
+        __shared__ int32_t s_warp_id[64][4];
 
         int tid = threadIdx.x;
         int warp_id = tid / 32;
         int lane_id = tid % 32;
-        int warp_m = warp_id / 2;
-        int warp_n = warp_id % 2;
+        int warp_m = warp_id / 4; // 0..1
+        int warp_n = warp_id % 4; // 0..3
         uint32_t shift = 4 * (lane_id % 4);
 
         float reg_run_max = -1e20f;
@@ -1263,10 +1406,9 @@ __global__ void __launch_bounds__(256, 3) w4a16_lm_head_quad_tile_argmax_kernel(
             int n_base = tile_n_64 * 64;
             int w_load_offset = k_sub_load * 64 + sub_col * 32 + col_in_sub;
 
-            float c[4][4] = {{0.0f}};
+            float c[2][2][4] = {{{0.0f}}};
             int smem_buf = 0;
 
-            // Preload first K=64 tile
             if (tid < 128) {
                 const uint4* w_src = &W_q4[0 * w_tile_stride + tile_n_128 * 256 + w_load_offset];
                 cp_async_cg_16(&sW[0][tid], w_src);
@@ -1301,21 +1443,35 @@ __global__ void __launch_bounds__(256, 3) w4a16_lm_head_quad_tile_argmax_kernel(
                 #pragma unroll 1
                 for (int sub_k = 0; sub_k < 64; sub_k += 16) {
                     int k_sub_idx = sub_k / 16;
-                    int a_r0 = warp_m * 16 + (lane_id / 4);
-                    int a_r1 = a_r0 + 8;
                     int a_c0 = sub_k + 2 * (lane_id % 4);
                     int a_c1 = a_c0 + 8;
 
-                    uint32_t a_frag[4] = {
-                        *reinterpret_cast<const uint32_t*>(&sA[a_r0][a_c0]),
-                        *reinterpret_cast<const uint32_t*>(&sA[a_r1][a_c0]),
-                        *reinterpret_cast<const uint32_t*>(&sA[a_r0][a_c1]),
-                        *reinterpret_cast<const uint32_t*>(&sA[a_r1][a_c1])
-                    };
-
+                    uint32_t a_frag[2][4];
                     #pragma unroll
-                    for (int sub_n = 0; sub_n < 4; ++sub_n) {
-                        int col_8_idx = warp_n * 4 + sub_n;
+                    for (int tm = 0; tm < 2; ++tm) {
+                        int a_r0 = warp_m * 32 + tm * 16 + (lane_id / 4);
+                        int a_r1 = a_r0 + 8;
+                        uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sA[a_r0][a_c0]);
+                        uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sA[a_r1][a_c0]);
+                        uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sA[a_r0][a_c1]);
+                        uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sA[a_r1][a_c1]);
+                        if constexpr (USE_FP16_MMA) {
+                            a_frag[tm][0] = cvt_bf162_to_f162(a0);
+                            a_frag[tm][1] = cvt_bf162_to_f162(a1);
+                            a_frag[tm][2] = cvt_bf162_to_f162(a2);
+                            a_frag[tm][3] = cvt_bf162_to_f162(a3);
+                        } else {
+                            a_frag[tm][0] = a0;
+                            a_frag[tm][1] = a1;
+                            a_frag[tm][2] = a2;
+                            a_frag[tm][3] = a3;
+                        }
+                    }
+
+                    uint32_t b_frag[2][2];
+                    #pragma unroll
+                    for (int sub_n = 0; sub_n < 2; ++sub_n) {
+                        int col_8_idx = warp_n * 2 + sub_n;
                         int w_base = k_sub_idx * 32 + col_8_idx * 4;
                         int b_col_idx = lane_id / 4;
 
@@ -1323,11 +1479,28 @@ __global__ void __launch_bounds__(256, 3) w4a16_lm_head_quad_tile_argmax_kernel(
                         uint32_t raw_b0 = sW_u32[(w_base + (b_col_idx / 4)) * 4 + (b_col_idx % 4)];
                         uint32_t raw_b1 = sW_u32[(w_base + 2 + (b_col_idx / 4)) * 4 + (b_col_idx % 4)];
 
-                        __nv_bfloat162 b0_v0 = unpack_4bit_bf16_fast(raw_b0 >> shift);
-                        __nv_bfloat162 b1_v0 = unpack_4bit_bf16_fast(raw_b1 >> shift);
-                        uint32_t b_frag[2] = {*reinterpret_cast<uint32_t*>(&b0_v0), *reinterpret_cast<uint32_t*>(&b1_v0)};
+                        if constexpr (USE_FP16_MMA) {
+                            half2 b0_v0 = unpack_4bit_f16_fast(raw_b0 >> shift);
+                            half2 b1_v0 = unpack_4bit_f16_fast(raw_b1 >> shift);
+                            b_frag[sub_n][0] = *reinterpret_cast<uint32_t*>(&b0_v0);
+                            b_frag[sub_n][1] = *reinterpret_cast<uint32_t*>(&b1_v0);
+                        } else {
+                            __nv_bfloat162 b0_v0 = unpack_4bit_bf16_fast(raw_b0 >> shift);
+                            __nv_bfloat162 b1_v0 = unpack_4bit_bf16_fast(raw_b1 >> shift);
+                            b_frag[sub_n][0] = *reinterpret_cast<uint32_t*>(&b0_v0);
+                            b_frag[sub_n][1] = *reinterpret_cast<uint32_t*>(&b1_v0);
+                        }
+                    }
 
-                        mma_m16n8k16_bf16(c[sub_n], a_frag, b_frag);
+                    #pragma unroll
+                    for (int sub_n = 0; sub_n < 2; ++sub_n) {
+                        if constexpr (USE_FP16_MMA) {
+                            mma_m16n8k16_f32_f16(c[0][sub_n], a_frag[0], b_frag[sub_n]);
+                            mma_m16n8k16_f32_f16(c[1][sub_n], a_frag[1], b_frag[sub_n]);
+                        } else {
+                            mma_m16n8k16_bf16(c[0][sub_n], a_frag[0], b_frag[sub_n]);
+                            mma_m16n8k16_bf16(c[1][sub_n], a_frag[1], b_frag[sub_n]);
+                        }
                     }
                 }
 
@@ -1352,50 +1525,54 @@ __global__ void __launch_bounds__(256, 3) w4a16_lm_head_quad_tile_argmax_kernel(
                 smem_buf = next_smem_buf;
             }
 
-            // In-Register Tile Argmax Reduction for M=64
-            int r_lo = warp_m * 16 + (lane_id / 4);
-            int r_hi = r_lo + 8;
-
-            float max_v_lo = -1e20f; int32_t max_id_lo = -1;
-            float max_v_hi = -1e20f; int32_t max_id_hi = -1;
-
             #pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                int id0 = n_base + warp_n * 32 + s * 8 + 2 * (lane_id % 4);
-                if (id0 < N && c[s][0] > max_v_lo) { max_v_lo = c[s][0]; max_id_lo = id0; }
-                if (id0 + 1 < N && c[s][1] > max_v_lo) { max_v_lo = c[s][1]; max_id_lo = id0 + 1; }
-                if (id0 < N && c[s][2] > max_v_hi) { max_v_hi = c[s][2]; max_id_hi = id0; }
-                if (id0 + 1 < N && c[s][3] > max_v_hi) { max_v_hi = c[s][3]; max_id_hi = id0 + 1; }
-            }
+            for (int tm = 0; tm < 2; ++tm) {
+                int r_lo = warp_m * 32 + tm * 16 + (lane_id / 4);
+                int r_hi = r_lo + 8;
+                float max_v_lo = -1e20f; int32_t max_id_lo = -1;
+                float max_v_hi = -1e20f; int32_t max_id_hi = -1;
 
-            #pragma unroll
-            for (int mask = 1; mask <= 2; mask *= 2) {
-                float ov_lo = __shfl_xor_sync(0xFFFFFFFF, max_v_lo, mask);
-                int32_t oid_lo = __shfl_xor_sync(0xFFFFFFFF, max_id_lo, mask);
-                if (ov_lo > max_v_lo) { max_v_lo = ov_lo; max_id_lo = oid_lo; }
-                float ov_hi = __shfl_xor_sync(0xFFFFFFFF, max_v_hi, mask);
-                int32_t oid_hi = __shfl_xor_sync(0xFFFFFFFF, max_id_hi, mask);
-                if (ov_hi > max_v_hi) { max_v_hi = ov_hi; max_id_hi = oid_hi; }
-            }
+                #pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    int id0 = n_base + warp_n * 16 + s * 8 + 2 * (lane_id % 4);
+                    if (id0 < N && c[tm][s][0] > max_v_lo) { max_v_lo = c[tm][s][0]; max_id_lo = id0; }
+                    if (id0 + 1 < N && c[tm][s][1] > max_v_lo) { max_v_lo = c[tm][s][1]; max_id_lo = id0 + 1; }
+                    if (id0 < N && c[tm][s][2] > max_v_hi) { max_v_hi = c[tm][s][2]; max_id_hi = id0; }
+                    if (id0 + 1 < N && c[tm][s][3] > max_v_hi) { max_v_hi = c[tm][s][3]; max_id_hi = id0 + 1; }
+                }
 
-            if ((lane_id % 4) == 0) {
-                s_warp_max[r_lo][warp_n] = max_v_lo;
-                s_warp_id[r_lo][warp_n]  = max_id_lo;
-                s_warp_max[r_hi][warp_n] = max_v_hi;
-                s_warp_id[r_hi][warp_n]  = max_id_hi;
+                #pragma unroll
+                for (int mask = 1; mask <= 2; mask *= 2) {
+                    float ov_lo = __shfl_xor_sync(0xFFFFFFFF, max_v_lo, mask);
+                    int32_t oid_lo = __shfl_xor_sync(0xFFFFFFFF, max_id_lo, mask);
+                    if (ov_lo > max_v_lo) { max_v_lo = ov_lo; max_id_lo = oid_lo; }
+                    float ov_hi = __shfl_xor_sync(0xFFFFFFFF, max_v_hi, mask);
+                    int32_t oid_hi = __shfl_xor_sync(0xFFFFFFFF, max_id_hi, mask);
+                    if (ov_hi > max_v_hi) { max_v_hi = ov_hi; max_id_hi = oid_hi; }
+                }
+
+                if ((lane_id % 4) == 0) {
+                    s_warp_max[r_lo][warp_n] = max_v_lo;
+                    s_warp_id[r_lo][warp_n]  = max_id_lo;
+                    s_warp_max[r_hi][warp_n] = max_v_hi;
+                    s_warp_id[r_hi][warp_n]  = max_id_hi;
+                }
             }
             __syncthreads();
 
             if (tid < 64) {
-                float v0 = s_warp_max[tid][0];
-                int32_t id0 = s_warp_id[tid][0];
-                float v1 = s_warp_max[tid][1];
-                int32_t id1 = s_warp_id[tid][1];
-                float best_v = (v1 > v0) ? v1 : v0;
-                int32_t best_id = (v1 > v0) ? id1 : id0;
-                if (best_v > reg_run_max) {
-                    reg_run_max = best_v;
-                    reg_run_id  = best_id;
+                float v = s_warp_max[tid][0];
+                int32_t id = s_warp_id[tid][0];
+                #pragma unroll
+                for (int w = 1; w < 4; ++w) {
+                    if (s_warp_max[tid][w] > v) {
+                        v = s_warp_max[tid][w];
+                        id = s_warp_id[tid][w];
+                    }
+                }
+                if (v > reg_run_max) {
+                    reg_run_max = v;
+                    reg_run_id  = id;
                 }
             }
             __syncthreads();
@@ -1487,6 +1664,29 @@ __global__ void __launch_bounds__(256, 3) w4a16_lm_head_quad_tile_argmax_kernel(
                     int a_c0_swz = (sub_k + 2 * (lane_id % 4)) ^ swz;
                     int a_c1_swz = (sub_k + 8 + 2 * (lane_id % 4)) ^ swz;
 
+                    uint32_t a_frag[2][4];
+                    #pragma unroll
+                    for (int tm = 0; tm < 2; ++tm) {
+                        int a_r0 = warp_m * 32 + tm * 16 + (lane_id / 4);
+                        int a_r1 = a_r0 + 8;
+                        uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smem.compute.sA[a_r0][a_c0_swz]);
+                        uint32_t a1 = *reinterpret_cast<const uint32_t*>(&smem.compute.sA[a_r1][a_c0_swz]);
+                        uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smem.compute.sA[a_r0][a_c1_swz]);
+                        uint32_t a3 = *reinterpret_cast<const uint32_t*>(&smem.compute.sA[a_r1][a_c1_swz]);
+                        if constexpr (USE_FP16_MMA) {
+                            a_frag[tm][0] = cvt_bf162_to_f162(a0);
+                            a_frag[tm][1] = cvt_bf162_to_f162(a1);
+                            a_frag[tm][2] = cvt_bf162_to_f162(a2);
+                            a_frag[tm][3] = cvt_bf162_to_f162(a3);
+                        } else {
+                            a_frag[tm][0] = a0;
+                            a_frag[tm][1] = a1;
+                            a_frag[tm][2] = a2;
+                            a_frag[tm][3] = a3;
+                        }
+                    }
+
+                    uint32_t b_frag[2][2];
                     #pragma unroll
                     for (int sub_n = 0; sub_n < 2; ++sub_n) {
                         int col_8_idx = warp_n * 2 + sub_n;
@@ -1499,23 +1699,27 @@ __global__ void __launch_bounds__(256, 3) w4a16_lm_head_quad_tile_argmax_kernel(
                         uint32_t raw_b0 = (b_col_idx % 4 == 0) ? w_vec0.x : ((b_col_idx % 4 == 1) ? w_vec0.y : ((b_col_idx % 4 == 2) ? w_vec0.z : w_vec0.w));
                         uint32_t raw_b1 = (b_col_idx % 4 == 0) ? w_vec1.x : ((b_col_idx % 4 == 1) ? w_vec1.y : ((b_col_idx % 4 == 2) ? w_vec1.z : w_vec1.w));
 
-                        __nv_bfloat162 b0_v0 = unpack_4bit_bf16_fast(raw_b0 >> shift);
-                        __nv_bfloat162 b1_v0 = unpack_4bit_bf16_fast(raw_b1 >> shift);
-                        uint32_t b_frag[2] = {*reinterpret_cast<uint32_t*>(&b0_v0), *reinterpret_cast<uint32_t*>(&b1_v0)};
+                        if constexpr (USE_FP16_MMA) {
+                            half2 b0_v0 = unpack_4bit_f16_fast(raw_b0 >> shift);
+                            half2 b1_v0 = unpack_4bit_f16_fast(raw_b1 >> shift);
+                            b_frag[sub_n][0] = *reinterpret_cast<uint32_t*>(&b0_v0);
+                            b_frag[sub_n][1] = *reinterpret_cast<uint32_t*>(&b1_v0);
+                        } else {
+                            __nv_bfloat162 b0_v0 = unpack_4bit_bf16_fast(raw_b0 >> shift);
+                            __nv_bfloat162 b1_v0 = unpack_4bit_bf16_fast(raw_b1 >> shift);
+                            b_frag[sub_n][0] = *reinterpret_cast<uint32_t*>(&b0_v0);
+                            b_frag[sub_n][1] = *reinterpret_cast<uint32_t*>(&b1_v0);
+                        }
+                    }
 
-                        #pragma unroll
-                        for (int tm = 0; tm < 2; ++tm) {
-                            int a_r0 = warp_m * 32 + tm * 16 + (lane_id / 4);
-                            int a_r1 = a_r0 + 8;
-
-                            uint32_t a_frag[4] = {
-                                *reinterpret_cast<const uint32_t*>(&smem.compute.sA[a_r0][a_c0_swz]),
-                                *reinterpret_cast<const uint32_t*>(&smem.compute.sA[a_r1][a_c0_swz]),
-                                *reinterpret_cast<const uint32_t*>(&smem.compute.sA[a_r0][a_c1_swz]),
-                                *reinterpret_cast<const uint32_t*>(&smem.compute.sA[a_r1][a_c1_swz])
-                            };
-
-                            mma_m16n8k16_bf16(c[tm][sub_n], a_frag, b_frag);
+                    #pragma unroll
+                    for (int sub_n = 0; sub_n < 2; ++sub_n) {
+                        if constexpr (USE_FP16_MMA) {
+                            mma_m16n8k16_f32_f16(c[0][sub_n], a_frag[0], b_frag[sub_n]);
+                            mma_m16n8k16_f32_f16(c[1][sub_n], a_frag[1], b_frag[sub_n]);
+                        } else {
+                            mma_m16n8k16_bf16(c[0][sub_n], a_frag[0], b_frag[sub_n]);
+                            mma_m16n8k16_bf16(c[1][sub_n], a_frag[1], b_frag[sub_n]);
                         }
                     }
                 }
@@ -1600,11 +1804,19 @@ __global__ void __launch_bounds__(256, 3) w4a16_lm_head_quad_tile_argmax_kernel(
     }
 }
 
-template __global__ void w4a16_lm_head_quad_tile_argmax_kernel<64>(
+template __global__ void w4a16_lm_head_quad_tile_argmax_kernel<64, false>(
     const __nv_bfloat16*, const uint4*, const __nv_bfloat16*, const __nv_bfloat16*,
     ArgmaxCandidate*, int, int, int, int);
 
-template __global__ void w4a16_lm_head_quad_tile_argmax_kernel<128>(
+template __global__ void w4a16_lm_head_quad_tile_argmax_kernel<128, false>(
+    const __nv_bfloat16*, const uint4*, const __nv_bfloat16*, const __nv_bfloat16*,
+    ArgmaxCandidate*, int, int, int, int);
+
+template __global__ void w4a16_lm_head_quad_tile_argmax_kernel<64, true>(
+    const __nv_bfloat16*, const uint4*, const __nv_bfloat16*, const __nv_bfloat16*,
+    ArgmaxCandidate*, int, int, int, int);
+
+template __global__ void w4a16_lm_head_quad_tile_argmax_kernel<128, true>(
     const __nv_bfloat16*, const uint4*, const __nv_bfloat16*, const __nv_bfloat16*,
     ArgmaxCandidate*, int, int, int, int);
 
