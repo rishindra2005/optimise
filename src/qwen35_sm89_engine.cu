@@ -22,7 +22,7 @@
 #ifndef QWEN35_ACTIVATIONS_DEFINED
 #define QWEN35_ACTIVATIONS_DEFINED
 __device__ __forceinline__ float silu(float x) {
-    return x / (1.0f + expf(-x));
+    return __fdividef(x, 1.0f + __expf(-x));
 }
 
 __device__ __forceinline__ float sigmoid(float x) {
@@ -44,15 +44,16 @@ struct ArgmaxCandidate {
 // PTX HMMA.16816 & Bit-Exact Single-Cycle LOP3 Unpacking Primitives
 // -----------------------------------------------------------------------------
 __device__ __forceinline__ __nv_bfloat162 unpack_4bit_bf16_fast(uint32_t packed_nibbles) {
-    const uint32_t magic = 0x43004300; // 128.0 in BF16
-    const uint32_t mask  = 0x000F000F;
+    const uint32_t magic     = 0x43004300; // 128.0 in BF16
+    const uint32_t magic_sub = 0x43084308; // 136.0 in BF16 (128 + 8) -> maps nibble to [-8, +7]
+    const uint32_t mask      = 0x000F000F;
     uint32_t biased;
     asm("lop3.b32 %0, %1, %2, %3, 0xEC;\n"
         : "=r"(biased)
         : "r"(packed_nibbles), "r"(magic), "r"(mask));
     __nv_bfloat162 biased_h = *reinterpret_cast<__nv_bfloat162*>(&biased);
-    __nv_bfloat162 magic_h = *reinterpret_cast<const __nv_bfloat162*>(&magic);
-    return __hsub2(biased_h, magic_h);
+    __nv_bfloat162 sub_h    = *reinterpret_cast<const __nv_bfloat162*>(&magic_sub);
+    return __hsub2(biased_h, sub_h);
 }
 #endif
 
@@ -1019,6 +1020,9 @@ struct Qwen35EngineState {
     float* d_ssm_a;
     float* d_ssm_bias;
     float* d_ssm_norm_w;
+    float* d_layer_norms;              // [64, 4096] Pre & Post layer RMSNorms
+    float* d_gqa_q_norm;               // [8, 256] GQA Q-norms
+    float* d_gqa_k_norm;               // [8, 256] GQA K-norms
     uint4* d_dummy_weights;
     uint4* d_lm_head_weights;          // [485 MB INT4 LM Head]
     __nv_bfloat16* d_scales;
@@ -1112,38 +1116,54 @@ void build_cuda_graph(Qwen35EngineState* state) {
     CHECK_CUDA(cudaStreamBeginCapture(state->stream, cudaStreamCaptureModeGlobal));
 
     for (int l = 0; l < state->config.num_layers; ++l) {
+        size_t layer_stride_elems = (104ULL * 1024ULL * 1024ULL) / sizeof(uint4);
+        const uint4* layer_base = state->d_dummy_weights + (size_t)l * layer_stride_elems;
+        const uint4* qkv_w = layer_base;
+        const uint4* out_w = layer_base + (24ULL * 1024ULL * 1024ULL / sizeof(uint4));
+        const uint4* gate_up_w = layer_base + (32ULL * 1024ULL * 1024ULL / sizeof(uint4));
+        const uint4* down_w = layer_base + (80ULL * 1024ULL * 1024ULL / sizeof(uint4));
+
+        const float* attn_norm_w = (state->d_layer_norms != nullptr) ? (state->d_layer_norms + (size_t)(2 * l) * 4096) : state->d_rms_w;
+        const float* post_attn_norm_w = (state->d_layer_norms != nullptr) ? (state->d_layer_norms + (size_t)(2 * l + 1) * 4096) : state->d_rms_w;
+        const float* next_norm_w = (l + 1 < state->config.num_layers) ? 
+            ((state->d_layer_norms != nullptr) ? (state->d_layer_norms + (size_t)(2 * (l + 1)) * 4096) : state->d_rms_w) :
+            state->d_rms_w;
+
         // 1. Layer Boundary Pre-Attention RMSNorm
         // At l == 0: pure pre-attention RMSNorm (layer 0 input)
         // At l > 0: already computed directly into state->d_norm_buf by previous layer's fused_splitk2_residual_rmsnorm_kernel!
         if (l == 0) {
             fast_rmsnorm_vectorized_kernel<<<B, 128, 0, state->stream>>>(
-                state->d_hidden_states, state->d_rms_w, state->d_norm_buf, B, 4096);
+                state->d_hidden_states, attn_norm_w, state->d_norm_buf, B, 4096);
         }
 
         // 2. QKV Projection GEMM
         if (B == 32) {
             w4a16_gemm_b32_engine_kernel<<<96, 256, 0, state->stream>>>(
-                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                state->d_norm_buf, qkv_w, state->d_scales, state->d_mins,
                 nullptr, state->d_qkv_gate_buf, nullptr, B, 4096, 12288, 1);
         } else {
             w4a16_gemm_engine_kernel<<<96, 256, 0, state->stream>>>(
-                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                state->d_norm_buf, qkv_w, state->d_scales, state->d_mins,
                 nullptr, state->d_qkv_gate_buf, nullptr, B, 4096, 12288, 1);
         }
 
         // 3. Attention / SSM Scan Execution
         if ((l + 1) % 4 != 0) {
             int ssm_l = l - (l / 4);
+            const float* l_ssm_a = state->d_ssm_a + (size_t)ssm_l * 32;
+            const float* l_ssm_dt = state->d_ssm_bias + (size_t)ssm_l * 32;
+            const float* l_ssm_norm = state->d_ssm_norm_w + (size_t)ssm_l * 128;
             if (B == 32) {
                 // Wave-balanced SSM: 32 heads x 16 = 512 blocks (14.22 waves on 36 SMs)
                 fused_gated_deltanet_b32_balanced_kernel<<<dim3(32, 16), 128, 0, state->stream>>>(
-                    state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, state->d_ssm_a, state->d_ssm_bias,
-                    state->d_ssm_norm_w, state->d_state_arena_fp8 + ssm_l * (B * 32 * 128 * 128),
+                    state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, l_ssm_a, l_ssm_dt,
+                    l_ssm_norm, state->d_state_arena_fp8 + ssm_l * (B * 32 * 128 * 128),
                     state->d_norm_buf, B);
             } else {
                 fused_gated_deltanet_fp8_engine_kernel<<<dim3(32, B), 128, 0, state->stream>>>(
-                    state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, state->d_ssm_a, state->d_ssm_bias,
-                    state->d_ssm_norm_w, state->d_state_arena_fp8 + ssm_l * (B * 32 * 128 * 128),
+                    state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, l_ssm_a, l_ssm_dt,
+                    l_ssm_norm, state->d_state_arena_fp8 + ssm_l * (B * 32 * 128 * 128),
                     state->d_norm_buf, B);
             }
         } else {
@@ -1178,31 +1198,31 @@ void build_cuda_graph(Qwen35EngineState* state) {
         // 4. Output Projection GEMM producing BF16 activations into d_qkv_gate_buf
         if (B == 32) {
             w4a16_gemm_b32_engine_kernel<<<32, 256, 0, state->stream>>>(
-                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                state->d_norm_buf, out_w, state->d_scales, state->d_mins,
                 nullptr, state->d_qkv_gate_buf, nullptr, B, 4096, 4096, 1);
         } else if (B == 16) {
             // 64 blocks saturates all 36 SMs on AD106 (zero idle SMs)
             w4a16_gemm_b16_out_proj_kernel<<<64, 256, 0, state->stream>>>(
-                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                state->d_norm_buf, out_w, state->d_scales, state->d_mins,
                 nullptr, state->d_qkv_gate_buf, nullptr, B, 4096, 4096);
         } else {
             w4a16_gemm_engine_kernel<<<32, 256, 0, state->stream>>>(
-                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                state->d_norm_buf, out_w, state->d_scales, state->d_mins,
                 nullptr, state->d_qkv_gate_buf, nullptr, B, 4096, 4096, 1);
         }
 
         // 5. Post-Attention: Fuses residual addition (d_hidden_states += d_qkv_gate_buf) AND MLP RMSNorm directly in 1 kernel!
         fused_residual_rmsnorm_vecload_kernel<<<B, 128, 0, state->stream>>>(
-            state->d_hidden_states, state->d_qkv_gate_buf, state->d_rms_w, state->d_norm_buf, B, 4096);
+            state->d_hidden_states, state->d_qkv_gate_buf, post_attn_norm_w, state->d_norm_buf, B, 4096);
 
         // 6. SwiGLU Gate+Up GEMM
         if (B == 32) {
             w4a16_gemm_b32_engine_kernel<<<192, 256, 0, state->stream>>>(
-                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                state->d_norm_buf, gate_up_w, state->d_scales, state->d_mins,
                 state->d_gemm_accum, nullptr, nullptr, B, 4096, 24576, 1);
         } else {
             w4a16_gemm_engine_kernel<<<192, 256, 0, state->stream>>>(
-                state->d_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+                state->d_norm_buf, gate_up_w, state->d_scales, state->d_mins,
                 state->d_gemm_accum, nullptr, nullptr, B, 4096, 24576, 1);
         }
 
@@ -1213,17 +1233,17 @@ void build_cuda_graph(Qwen35EngineState* state) {
         // 7. FFN Down Projection GEMM (SplitK=2, non-atomic writing to slice 0 and slice 1, ZERO memset!)
         if (B == 32) {
             w4a16_gemm_b32_engine_kernel<<<64, 256, 0, state->stream>>>(
-                state->d_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
+                state->d_mlp_intermediate, down_w, state->d_scales, state->d_mins,
                 state->d_gemm_accum, nullptr, nullptr, B, 12288, 4096, 2);
         } else {
             w4a16_gemm_engine_kernel<<<64, 256, 0, state->stream>>>(
-                state->d_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
+                state->d_mlp_intermediate, down_w, state->d_scales, state->d_mins,
                 state->d_gemm_accum, nullptr, nullptr, B, 12288, 4096, 2);
         }
 
         // 8. Post-FFN Down GEMM: Fused Split-K=2 Reduction + Residual Add + Next-Layer RMSNorm into 1 single pass!
         fused_splitk2_residual_rmsnorm_kernel<<<B, 128, 0, state->stream>>>(
-            state->d_hidden_states, state->d_gemm_accum, state->d_rms_w, state->d_norm_buf, B, 4096);
+            state->d_hidden_states, state->d_gemm_accum, next_norm_w, state->d_norm_buf, B, 4096);
     }
 
     // 9. LM Head W4A16 GEMM with In-Register Tile Argmax Epilogue
@@ -1365,9 +1385,9 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
         state->d_mtp_mlp_down_w,
         state->d_mtp_rmsnorm_w,
         state->d_mtp_embed_tokens,
-        (const uint4*)state->d_mtp_eh_proj_w,
-        state->d_mtp_scales,
-        state->d_mtp_mins,
+        (const uint4*)state->d_lm_head_weights,
+        state->d_scales,
+        state->d_mins,
         state->d_token_ids,
         state->d_token_history,
         state->d_mtp_draft_tokens,
@@ -1389,35 +1409,51 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
 
     // 3. 32-layer verification forward pass
     for (int l = 0; l < state->config.num_layers; ++l) {
+        size_t layer_stride_elems = (104ULL * 1024ULL * 1024ULL) / sizeof(uint4);
+        const uint4* layer_base = state->d_dummy_weights + (size_t)l * layer_stride_elems;
+        const uint4* qkv_w = layer_base;
+        const uint4* out_w = layer_base + (24ULL * 1024ULL * 1024ULL / sizeof(uint4));
+        const uint4* gate_up_w = layer_base + (32ULL * 1024ULL * 1024ULL / sizeof(uint4));
+        const uint4* down_w = layer_base + (80ULL * 1024ULL * 1024ULL / sizeof(uint4));
+
+        const float* attn_norm_w = (state->d_layer_norms != nullptr) ? (state->d_layer_norms + (size_t)(2 * l) * 4096) : state->d_rms_w;
+        const float* post_attn_norm_w = (state->d_layer_norms != nullptr) ? (state->d_layer_norms + (size_t)(2 * l + 1) * 4096) : state->d_rms_w;
+        const float* next_norm_w = (l + 1 < state->config.num_layers) ? 
+            ((state->d_layer_norms != nullptr) ? (state->d_layer_norms + (size_t)(2 * (l + 1)) * 4096) : state->d_rms_w) :
+            state->d_rms_w;
+
         if (l == 0) {
             fast_rmsnorm_vectorized_kernel<<<M, 128, 0, state->stream>>>(
-                state->d_mtp_hidden_states, state->d_rms_w, state->d_mtp_norm_buf, M, 4096);
+                state->d_mtp_hidden_states, attn_norm_w, state->d_mtp_norm_buf, M, 4096);
         }
 
         // QKV Projection GEMM
         int m_tiles = (M + 63) / 64;
         if (M <= 16) {
-            w4a16_gemm_mtp_quad_hmma_kernel<1, true><<<96, 256, 0, state->stream>>>(
-                state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<1, false><<<96, 256, 0, state->stream>>>(
+                state->d_mtp_norm_buf, qkv_w, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 12288, 1);
         } else if (M <= 32) {
-            w4a16_gemm_mtp_quad_hmma_kernel<2, true><<<96, 256, 0, state->stream>>>(
-                state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<2, false><<<96, 256, 0, state->stream>>>(
+                state->d_mtp_norm_buf, qkv_w, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 12288, 1);
         } else if (M <= 64) {
-            w4a16_gemm_mtp_quad_hmma_kernel<4, true><<<96, 256, 0, state->stream>>>(
-                state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<4, false><<<96, 256, 0, state->stream>>>(
+                state->d_mtp_norm_buf, qkv_w, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 12288, 1);
         } else {
-            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<96 * m_tiles, 256, 0, state->stream>>>(
-                state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<8, false><<<96 * m_tiles, 256, 0, state->stream>>>(
+                state->d_mtp_norm_buf, qkv_w, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 12288, 1);
         }
 
         // Attention / SSM
         if ((l + 1) % 4 != 0) {
             int ssm_l = l - (l / 4);
-            const float* l_conv_w = (state->d_conv_weights != nullptr) ? (state->d_conv_weights + (size_t)ssm_l * 8192 * 4) : nullptr;
+            const float* l_ssm_a = state->d_ssm_a + (size_t)ssm_l * 32;
+            const float* l_ssm_dt = state->d_ssm_bias + (size_t)ssm_l * 32;
+            const float* l_ssm_norm = state->d_ssm_norm_w + (size_t)ssm_l * 128;
+            const float* l_conv_w = (state->d_conv_weights != nullptr) ? (state->d_conv_weights + (size_t)ssm_l * 32768) : nullptr;
             const float* l_conv_b = (state->d_conv_bias != nullptr) ? (state->d_conv_bias + (size_t)ssm_l * 8192) : nullptr;
             __nv_bfloat16* l_conv_state = state->d_conv_state + (size_t)ssm_l * (B * 3 * 8192);
 
@@ -1431,11 +1467,14 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
 
             fused_gated_deltanet_mtp_verify_kernel<<<dim3(32, B), 128, 0, state->stream>>>(
                 state->d_mtp_qkv_gate_buf, state->d_mtp_qkv_gate_buf + 4096,
-                state->d_ssm_a, state->d_ssm_bias, state->d_ssm_norm_w,
+                l_ssm_a, l_ssm_dt, l_ssm_norm,
                 state->d_state_arena_fp8 + (size_t)ssm_l * (B * 32 * 128 * 128),
                 nullptr,
                 state->d_mtp_norm_buf, B, n_cand);
         } else {
+            int gqa_l = l / 4;
+            const float* l_q_norm = (state->d_gqa_q_norm != nullptr) ? (state->d_gqa_q_norm + (size_t)gqa_l * 256) : (float*)state->d_q_norm_w;
+
             int seq_len = (state->max_seq_len > 0) ? state->max_seq_len : 512;
             dispatch_fast_gqa_mtp_verify(
                 state->stream,
@@ -1452,43 +1491,43 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
 
         // Out Projection GEMM
         if (M <= 16) {
-            w4a16_gemm_mtp_quad_hmma_kernel<1, true><<<32, 256, 0, state->stream>>>(
-                state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<1, false><<<32, 256, 0, state->stream>>>(
+                state->d_mtp_norm_buf, out_w, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 4096, 1);
         } else if (M <= 32) {
-            w4a16_gemm_mtp_quad_hmma_kernel<2, true><<<32, 256, 0, state->stream>>>(
-                state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<2, false><<<32, 256, 0, state->stream>>>(
+                state->d_mtp_norm_buf, out_w, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 4096, 1);
         } else if (M <= 64) {
-            w4a16_gemm_mtp_quad_hmma_kernel<4, true><<<32, 256, 0, state->stream>>>(
-                state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<4, false><<<32, 256, 0, state->stream>>>(
+                state->d_mtp_norm_buf, out_w, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 4096, 1);
         } else {
-            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<32 * m_tiles, 256, 0, state->stream>>>(
-                state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<8, false><<<32 * m_tiles, 256, 0, state->stream>>>(
+                state->d_mtp_norm_buf, out_w, state->d_scales, state->d_mins,
                 nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 4096, 1);
         }
 
         // Post-Attention: Fused Residual Add + MLP RMSNorm directly into d_mtp_norm_buf
         fused_residual_rmsnorm_vecload_kernel<<<M, 128, 0, state->stream>>>(
-            state->d_mtp_hidden_states, state->d_mtp_qkv_gate_buf, state->d_rms_w, state->d_mtp_norm_buf, M, 4096);
+            state->d_mtp_hidden_states, state->d_mtp_qkv_gate_buf, post_attn_norm_w, state->d_mtp_norm_buf, M, 4096);
 
         // Gate+Up GEMM
         if (M <= 16) {
-            w4a16_gemm_mtp_quad_hmma_kernel<1, true><<<192, 256, 0, state->stream>>>(
-                state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<1, false><<<192, 256, 0, state->stream>>>(
+                state->d_mtp_norm_buf, gate_up_w, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 4096, 24576, 1);
         } else if (M <= 32) {
-            w4a16_gemm_mtp_quad_hmma_kernel<2, true><<<192, 256, 0, state->stream>>>(
-                state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<2, false><<<192, 256, 0, state->stream>>>(
+                state->d_mtp_norm_buf, gate_up_w, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 4096, 24576, 1);
         } else if (M <= 64) {
-            w4a16_gemm_mtp_quad_hmma_kernel<4, true><<<192, 256, 0, state->stream>>>(
-                state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<4, false><<<192, 256, 0, state->stream>>>(
+                state->d_mtp_norm_buf, gate_up_w, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 4096, 24576, 1);
         } else {
-            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<192 * m_tiles, 256, 0, state->stream>>>(
-                state->d_mtp_norm_buf, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<8, false><<<192 * m_tiles, 256, 0, state->stream>>>(
+                state->d_mtp_norm_buf, gate_up_w, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 4096, 24576, 1);
         }
 
@@ -1498,26 +1537,26 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
 
         // Down GEMM (SplitK=2, non-atomic writing to slice 0 and slice 1, ZERO memset!)
         if (M <= 16) {
-            w4a16_gemm_mtp_quad_hmma_kernel<1, true><<<64, 256, 0, state->stream>>>(
-                state->d_mtp_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<1, false><<<64, 256, 0, state->stream>>>(
+                state->d_mtp_mlp_intermediate, down_w, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 12288, 4096, 2);
         } else if (M <= 32) {
-            w4a16_gemm_mtp_quad_hmma_kernel<2, true><<<64, 256, 0, state->stream>>>(
-                state->d_mtp_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<2, false><<<64, 256, 0, state->stream>>>(
+                state->d_mtp_mlp_intermediate, down_w, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 12288, 4096, 2);
         } else if (M <= 64) {
-            w4a16_gemm_mtp_quad_hmma_kernel<4, true><<<64, 256, 0, state->stream>>>(
-                state->d_mtp_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<4, false><<<64, 256, 0, state->stream>>>(
+                state->d_mtp_mlp_intermediate, down_w, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 12288, 4096, 2);
         } else {
-            w4a16_gemm_mtp_quad_hmma_kernel<8, true><<<64 * m_tiles, 256, 0, state->stream>>>(
-                state->d_mtp_mlp_intermediate, state->d_dummy_weights, state->d_scales, state->d_mins,
+            w4a16_gemm_mtp_quad_hmma_kernel<8, false><<<64 * m_tiles, 256, 0, state->stream>>>(
+                state->d_mtp_mlp_intermediate, down_w, state->d_scales, state->d_mins,
                 state->d_mtp_gemm_accum, nullptr, nullptr, M, 12288, 4096, 2);
         }
 
         // Post-FFN Down GEMM: Fused Split-K=2 Reduction + Residual Add + Next-Layer RMSNorm into 1 single pass!
         fused_splitk2_residual_rmsnorm_kernel<<<M, 128, 0, state->stream>>>(
-            state->d_mtp_hidden_states, state->d_mtp_gemm_accum, state->d_rms_w, state->d_mtp_norm_buf, M, 4096);
+            state->d_mtp_hidden_states, state->d_mtp_gemm_accum, next_norm_w, state->d_mtp_norm_buf, M, 4096);
     }
 
     // 4. LM Head W4A16 Tile Argmax
@@ -1582,6 +1621,131 @@ void build_mtp_cuda_graph(Qwen35EngineState* state) {
     CHECK_CUDA(cudaStreamEndCapture(state->stream, &state->mtp_graph));
     CHECK_CUDA(cudaGraphInstantiate(&state->mtp_graph_exec, state->mtp_graph, nullptr, nullptr, 0));
     state->mtp_graph_built = true;
+}
+
+static void load_real_model_weights_if_available(Qwen35EngineState* state) {
+    // 1. Output RMSNorm weights
+    FILE* f_norm = fopen("data/output_norm.bin", "rb");
+    if (f_norm) {
+        float h_norm[4096];
+        if (fread(h_norm, sizeof(float), 4096, f_norm) == 4096) {
+            CHECK_CUDA(cudaMemcpy(state->d_rms_w, h_norm, 4096 * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        fclose(f_norm);
+    }
+
+    // 2. LM Head packed W4 weights (485 MB)
+    FILE* f_lm = fopen("data/lm_head_w4.bin", "rb");
+    if (f_lm) {
+        size_t total_bytes = (size_t)(4096 / 8) * 248320 * sizeof(uint32_t);
+        void* h_buf = malloc(64 * 1024 * 1024);
+        if (h_buf) {
+            size_t bytes_copied = 0;
+            char* d_ptr = reinterpret_cast<char*>(state->d_lm_head_weights);
+            while (bytes_copied < total_bytes) {
+                size_t chunk = min((size_t)64 * 1024 * 1024, total_bytes - bytes_copied);
+                size_t nr = fread(h_buf, 1, chunk, f_lm);
+                if (nr > 0) {
+                    CHECK_CUDA(cudaMemcpy(d_ptr + bytes_copied, h_buf, nr, cudaMemcpyHostToDevice));
+                    bytes_copied += nr;
+                } else break;
+            }
+            free(h_buf);
+        }
+        fclose(f_lm);
+    }
+
+    // 3. 32-layer Backbone packed W4 weights (3,328 MB)
+    FILE* f_bb = fopen("data/backbone_w4a16.bin", "rb");
+    if (f_bb) {
+        size_t total_bb_bytes = 3328ULL * 1024ULL * 1024ULL;
+        void* h_buf = malloc(64 * 1024 * 1024);
+        if (h_buf) {
+            size_t bytes_copied = 0;
+            char* d_ptr = reinterpret_cast<char*>(state->d_dummy_weights);
+            while (bytes_copied < total_bb_bytes) {
+                size_t chunk = min((size_t)64 * 1024 * 1024, total_bb_bytes - bytes_copied);
+                size_t nr = fread(h_buf, 1, chunk, f_bb);
+                if (nr > 0) {
+                    CHECK_CUDA(cudaMemcpy(d_ptr + bytes_copied, h_buf, nr, cudaMemcpyHostToDevice));
+                    bytes_copied += nr;
+                } else break;
+            }
+            free(h_buf);
+        }
+        fclose(f_bb);
+    }
+
+    // 4. Layer Norms (64 * 4096 floats = 1 MB)
+    FILE* f_ln = fopen("data/layer_norms.bin", "rb");
+    if (f_ln && state->d_layer_norms) {
+        float* h_ln = (float*)malloc(64 * 4096 * sizeof(float));
+        if (h_ln) {
+            if (fread(h_ln, sizeof(float), 64 * 4096, f_ln) == 64 * 4096) {
+                CHECK_CUDA(cudaMemcpy(state->d_layer_norms, h_ln, 64 * 4096 * sizeof(float), cudaMemcpyHostToDevice));
+            }
+            free(h_ln);
+        }
+        fclose(f_ln);
+    }
+
+    // 5. SSM parameters: ssm_a (24*32), ssm_dt_bias (24*32), ssm_norm_w (24*128), conv_weights (24*32768)
+    FILE* f_sa = fopen("data/ssm_a.bin", "rb");
+    if (f_sa && state->d_ssm_a) {
+        float h_sa[24 * 32];
+        if (fread(h_sa, sizeof(float), 24 * 32, f_sa) == 24 * 32) {
+            CHECK_CUDA(cudaMemcpy(state->d_ssm_a, h_sa, 24 * 32 * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        fclose(f_sa);
+    }
+
+    FILE* f_sdt = fopen("data/ssm_dt_bias.bin", "rb");
+    if (f_sdt && state->d_ssm_bias) {
+        float h_sdt[24 * 32];
+        if (fread(h_sdt, sizeof(float), 24 * 32, f_sdt) == 24 * 32) {
+            CHECK_CUDA(cudaMemcpy(state->d_ssm_bias, h_sdt, 24 * 32 * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        fclose(f_sdt);
+    }
+
+    FILE* f_sn = fopen("data/ssm_norm_w.bin", "rb");
+    if (f_sn && state->d_ssm_norm_w) {
+        float h_sn[24 * 128];
+        if (fread(h_sn, sizeof(float), 24 * 128, f_sn) == 24 * 128) {
+            CHECK_CUDA(cudaMemcpy(state->d_ssm_norm_w, h_sn, 24 * 128 * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        fclose(f_sn);
+    }
+
+    FILE* f_scw = fopen("data/conv_weights.bin", "rb");
+    if (f_scw && state->d_conv_weights) {
+        float* h_cw = (float*)malloc(24 * 4 * 8192 * sizeof(float));
+        if (h_cw) {
+            if (fread(h_cw, sizeof(float), 24 * 4 * 8192, f_scw) == 24 * 4 * 8192) {
+                CHECK_CUDA(cudaMemcpy(state->d_conv_weights, h_cw, 24 * 4 * 8192 * sizeof(float), cudaMemcpyHostToDevice));
+            }
+            free(h_cw);
+        }
+        fclose(f_scw);
+    }
+
+    FILE* f_gq = fopen("data/gqa_q_norm.bin", "rb");
+    if (f_gq && state->d_gqa_q_norm) {
+        float h_gq[8 * 256];
+        if (fread(h_gq, sizeof(float), 8 * 256, f_gq) == 8 * 256) {
+            CHECK_CUDA(cudaMemcpy(state->d_gqa_q_norm, h_gq, 8 * 256 * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        fclose(f_gq);
+    }
+
+    FILE* f_gk = fopen("data/gqa_k_norm.bin", "rb");
+    if (f_gk && state->d_gqa_k_norm) {
+        float h_gk[8 * 256];
+        if (fread(h_gk, sizeof(float), 8 * 256, f_gk) == 8 * 256) {
+            CHECK_CUDA(cudaMemcpy(state->d_gqa_k_norm, h_gk, 8 * 256 * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        fclose(f_gk);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1679,9 +1843,13 @@ void* qwen35_engine_init(const char* weight_path, int batch_size) {
 
     // 4. Allocate weights & norm buffers
     CHECK_CUDA(cudaMalloc(&state->d_rms_w, 4096 * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&state->d_ssm_a, 32 * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&state->d_ssm_bias, 32 * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&state->d_ssm_norm_w, 128 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_layer_norms, 64 * 4096 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_ssm_a, 24 * 32 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_ssm_bias, 24 * 32 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_ssm_norm_w, 24 * 128 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_conv_weights, 24 * 4 * 8192 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_gqa_q_norm, 8 * 256 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_gqa_k_norm, 8 * 256 * sizeof(float)));
     size_t unaliased_layer_weights = 3328ULL * 1024ULL * 1024ULL; // 3,328 MB (32 layers * 104 MB)
     CHECK_CUDA(cudaMalloc(&state->d_dummy_weights, unaliased_layer_weights));
     CHECK_CUDA(cudaMalloc(&state->d_lm_head_weights, (size_t)(4096 / 8) * 248320 * sizeof(uint32_t))); // 485 MB INT4 LM Head
@@ -1694,6 +1862,7 @@ void* qwen35_engine_init(const char* weight_path, int batch_size) {
     CHECK_CUDA(cudaMemset(state->d_lm_head_weights, 0x12, (size_t)(4096 / 8) * 248320 * sizeof(uint32_t)));
     CHECK_CUDA(cudaMemset(state->d_scales, 0x38, 24576 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMemset(state->d_mins, 0x00, 24576 * sizeof(__nv_bfloat16)));
+    load_real_model_weights_if_available(state);
 
     // Apply L2 Access Policy Window to Lock the 22.0 MB Workspace in L2 Cache!
     CHECK_CUDA(apply_l2_persisting_policy(state->stream, state->d_workspace, workspace_bytes));
@@ -1737,7 +1906,6 @@ void* qwen35_engine_init(const char* weight_path, int batch_size) {
     size_t conv_state_bytes = (size_t)state->config.num_ssm_layers * B * 3 * 8192 * sizeof(__nv_bfloat16);
     CHECK_CUDA(cudaMalloc(&state->d_conv_state, conv_state_bytes));
     CHECK_CUDA(cudaMemset(state->d_conv_state, 0, conv_state_bytes));
-    state->d_conv_weights = nullptr;
     state->d_conv_bias = nullptr;
 
     CHECK_CUDA(cudaMalloc(&state->d_external_draft_override, sizeof(int)));
@@ -1862,6 +2030,18 @@ void qwen35_engine_decode_step(
     float* h_logits)
 {
     qwen35_engine_decode_step_with_tokens(handle, h_token_ids, h_logits, nullptr);
+}
+
+void qwen35_engine_set_hidden_states(
+    void* handle,
+    const __nv_bfloat16* h_hidden_states)
+{
+    Qwen35EngineState* state = (Qwen35EngineState*)handle;
+    int B = state->config.batch_size;
+    CHECK_CUDA(cudaMemcpyAsync(state->d_hidden_states, h_hidden_states,
+                               (size_t)B * 4096 * sizeof(__nv_bfloat16),
+                               cudaMemcpyHostToDevice, state->stream));
+    CHECK_CUDA(cudaStreamSynchronize(state->stream));
 }
 
 float qwen35_engine_benchmark_graph_dual(void* handle, int num_steps, float* out_wall_ms) {
@@ -2131,7 +2311,7 @@ void qwen35_engine_profile_mtp_breakdown(void* handle) {
             state->d_hidden_states, state->d_mtp_eh_proj_w, state->d_mtp_attn_qkv_w,
             state->d_mtp_attn_out_w, state->d_mtp_mlp_gate_up_w, state->d_mtp_mlp_down_w,
             state->d_mtp_rmsnorm_w, state->d_mtp_embed_tokens,
-            (const uint4*)state->d_mtp_eh_proj_w, state->d_mtp_scales, state->d_mtp_mins,
+            (const uint4*)state->d_lm_head_weights, state->d_scales, state->d_mins,
             state->d_token_ids, state->d_token_history, state->d_mtp_draft_tokens,
             B, 8192, 0, 8192, nullptr, state->d_external_draft_override);
     });
@@ -2399,9 +2579,14 @@ void* qwen35_engine_init_sweep(int batch_size, int max_seq_len) {
     CHECK_CUDA(cudaMemset(state->d_k_scales, 0x3F, 4 * sizeof(float)));
     CHECK_CUDA(cudaMemset(state->d_v_scales, 0x3F, 4 * sizeof(float)));
 
-    // 3. Persistent Activation Workspace (6.0 MB pinned in L2 with lifespan aliasing)
+    // 3. Persistent Activation Workspace (pinned in L2 with lifespan aliasing)
     configure_persisting_l2_cache(0, QWEN35_L2_PERSIST_BYTES);
-    size_t workspace_bytes = QWEN35_L2_PERSIST_BYTES; // 6.0 MB Right-Sized Persisting L2 Window
+    size_t required_ws = (size_t)B * 4096 * sizeof(__nv_bfloat16) * 2 +
+                         (size_t)B * 12288 * sizeof(__nv_bfloat16) +
+                         (size_t)B * 24576 * sizeof(float) +
+                         (size_t)B * sizeof(int32_t) * 2 +
+                         (size_t)B * num_lm_blocks * sizeof(ArgmaxCandidate) + 4096;
+    size_t workspace_bytes = (required_ws > QWEN35_L2_PERSIST_BYTES) ? align_to_256(required_ws) : QWEN35_L2_PERSIST_BYTES;
     CHECK_CUDA(cudaMalloc(&state->d_workspace, workspace_bytes));
     char* ws = reinterpret_cast<char*>(state->d_workspace);
     size_t ws_offset = 0;
@@ -2440,20 +2625,26 @@ void* qwen35_engine_init_sweep(int batch_size, int max_seq_len) {
 
     // Weights & parameters
     CHECK_CUDA(cudaMalloc(&state->d_rms_w, 4096 * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&state->d_ssm_a, 32 * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&state->d_ssm_bias, 32 * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&state->d_ssm_norm_w, 128 * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&state->d_dummy_weights, 64 * 1024 * 1024));
+    CHECK_CUDA(cudaMalloc(&state->d_layer_norms, 64 * 4096 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_ssm_a, 24 * 32 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_ssm_bias, 24 * 32 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_ssm_norm_w, 24 * 128 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_conv_weights, 24 * 4 * 8192 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_gqa_q_norm, 8 * 256 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&state->d_gqa_k_norm, 8 * 256 * sizeof(float)));
+    size_t unaliased_layer_weights = 3328ULL * 1024ULL * 1024ULL; // 3,328 MB
+    CHECK_CUDA(cudaMalloc(&state->d_dummy_weights, unaliased_layer_weights));
     CHECK_CUDA(cudaMalloc(&state->d_lm_head_weights, (size_t)(4096 / 8) * 248320 * sizeof(uint32_t)));
     CHECK_CUDA(cudaMalloc(&state->d_scales, 24576 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMalloc(&state->d_mins, 24576 * sizeof(__nv_bfloat16)));
 
     CHECK_CUDA(cudaMemset(state->d_rms_w, 0x3F, 4096 * sizeof(float)));
-    CHECK_CUDA(cudaMemset(state->d_ssm_norm_w, 0x3F, 128 * sizeof(float)));
-    CHECK_CUDA(cudaMemset(state->d_dummy_weights, 0x12, 64 * 1024 * 1024));
+    CHECK_CUDA(cudaMemset(state->d_ssm_norm_w, 0x3F, 24 * 128 * sizeof(float)));
+    CHECK_CUDA(cudaMemset(state->d_dummy_weights, 0x12, unaliased_layer_weights));
     CHECK_CUDA(cudaMemset(state->d_lm_head_weights, 0x12, (size_t)(4096 / 8) * 248320 * sizeof(uint32_t)));
     CHECK_CUDA(cudaMemset(state->d_scales, 0x38, 24576 * sizeof(__nv_bfloat16)));
     CHECK_CUDA(cudaMemset(state->d_mins, 0x00, 24576 * sizeof(__nv_bfloat16)));
+    load_real_model_weights_if_available(state);
 
     // 4. Split-KV Buffers (supports S up to 8192 with 16 splits, sized for up to 4*B MTP candidates)
     int max_splits = 16;
@@ -2520,7 +2711,7 @@ float qwen35_engine_benchmark_prefill(void* handle, int seq_len) {
         state->d_k_scales, state->d_v_scales, state->d_q_prefill, B, S_chunk, 64);
     CHECK_CUDA(cudaStreamSynchronize(state->stream));
 
-    int iters = (S >= 2048) ? 2 : 4;
+    int iters = (S >= 2048) ? 1 : ((S >= 512) ? 2 : 3);
     CHECK_CUDA(cudaEventRecord(start, state->stream));
     for (int it = 0; it < iters; ++it) {
         for (int c = 0; c < num_chunks; ++c) {
@@ -2612,13 +2803,14 @@ float qwen35_engine_benchmark_decode_sweep(void* handle, int num_steps, int curr
                         state->d_k_scales, state->d_v_scales, state->d_page_table,
                         state->d_norm_buf, B, S, 64);
                 } else {
+                    int max_pages_param = max(128, (state->max_seq_len + 63) / 64);
                     fast_gqa_grouped_splitkv_fp8_kernel<<<grid_split_grouped, block_split_grouped, 0, state->stream>>>(
                         state->d_qkv_gate_buf, state->d_qkv_gate_buf + 4096, state->d_q_norm_w,
                         state->d_paged_k_pool_fp8, state->d_paged_v_pool_fp8,
                         state->d_k_scales, state->d_v_scales, state->d_page_table,
                         state->d_split_max, state->d_split_sum, state->d_split_accum,
                         state->d_norm_buf,
-                        B, S, 64, 128, tokens_per_split, N_splits);
+                        B, S, 64, max_pages_param, tokens_per_split, N_splits);
                     fast_gqa_grouped_merge_kernel<<<grid_merge, block_merge, 0, state->stream>>>(
                         state->d_split_max, state->d_split_sum, state->d_split_accum,
                         state->d_qkv_gate_buf + 4096, state->d_norm_buf, B, N_splits);
@@ -2658,7 +2850,7 @@ float qwen35_engine_benchmark_decode_sweep(void* handle, int num_steps, int curr
                     state->d_gemm_accum, nullptr, nullptr, B, 4096, 24576, 1);
             }
 
-            fast_swiglu_inplace_vectorized_kernel<<<(B * 12288 / 8 + 255) / 256, 256, 0, state->stream>>>(
+            fast_swiglu_inplace_vectorized_kernel<<<dim3(6, B), 256, 0, state->stream>>>(
                 state->d_gemm_accum, state->d_mlp_intermediate, B, 12288);
 
             // Down GEMM (SplitK=2, non-atomic writing to slice 0 and 1, ZERO memset!)
@@ -2824,6 +3016,215 @@ int qwen35_forward_bare_metal_mtp_step(
     CHECK_CUDA(cudaMemcpy(h_acc, state->d_mtp_num_accepted, B * sizeof(int), cudaMemcpyDeviceToHost));
     for (int b = 0; b < B; ++b) total_accepted += h_acc[b];
     return total_accepted;
+}
+
+extern "C" void qwen35_engine_debug_mtp_buffers(void* handle) {
+    Qwen35EngineState* state = (Qwen35EngineState*)handle;
+    if (!state) return;
+    int B = state->config.batch_size;
+    int n_cand = state->mtp_lookahead_k + 1;
+    int M = n_cand * B;
+
+    int32_t in_tokens[16] = {0};
+    int32_t drafts[64] = {0};
+    int32_t v_batch[64] = {0};
+    int32_t v_out[64] = {0};
+    int32_t accepted[64] = {0};
+    int num_acc[16] = {0};
+
+    cudaMemcpy(in_tokens, state->d_token_ids, B * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(drafts, state->d_mtp_draft_tokens, B * 4 * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(v_batch, state->d_mtp_verify_batch, M * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(v_out, state->d_mtp_verify_tokens_out, M * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(accepted, state->d_mtp_accepted_tokens, M * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(num_acc, state->d_mtp_num_accepted, B * sizeof(int), cudaMemcpyDeviceToHost);
+
+    printf("[DEBUG MTP] B=%d, n_cand=%d, k=%d, mtp_graph_built=%d\n", B, n_cand, state->mtp_lookahead_k, (int)state->mtp_graph_built);
+    printf("  input_tokens: [%d]\n", in_tokens[0]);
+    printf("  draft_tokens: [%d, %d, %d, %d]\n", drafts[0], drafts[1], drafts[2], drafts[3]);
+    printf("  verify_batch: [%d, %d, %d, %d, %d]\n", v_batch[0], v_batch[1], v_batch[2], v_batch[3], (n_cand > 4 ? v_batch[4] : 0));
+    printf("  verify_tokens_out: [%d, %d, %d, %d, %d]\n", v_out[0], v_out[1], v_out[2], v_out[3], (n_cand > 4 ? v_out[4] : 0));
+    printf("  accepted_tokens: [%d, %d, %d, %d, %d]\n", accepted[0], accepted[1], accepted[2], accepted[3], (n_cand > 4 ? accepted[4] : 0));
+    printf("  num_accepted: %d\n", num_acc[0]);
+
+    // Inspect d_hidden_states
+    __nv_bfloat16 h_hid[4096];
+    cudaMemcpy(h_hid, state->d_hidden_states, 4096 * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+    int nans_hid = 0;
+    float min_hid = 1e20f, max_hid = -1e20f;
+    for (int i = 0; i < 4096; ++i) {
+        float v = __bfloat162float(h_hid[i]);
+        if (std::isnan(v)) nans_hid++;
+        else { if (v < min_hid) min_hid = v; if (v > max_hid) max_hid = v; }
+    }
+    printf("  d_hidden_states[0]: nans=%d, min=%f, max=%f\n", nans_hid, min_hid, max_hid);
+
+    // Inspect d_rms_w
+    float h_rms[4096];
+    cudaMemcpy(h_rms, state->d_rms_w, 4096 * sizeof(float), cudaMemcpyDeviceToHost);
+    int nans_rms = 0;
+    float min_rms = 1e20f, max_rms = -1e20f;
+    for (int i = 0; i < 4096; ++i) {
+        float v = h_rms[i];
+        if (std::isnan(v)) nans_rms++;
+        else { if (v < min_rms) min_rms = v; if (v > max_rms) max_rms = v; }
+    }
+    printf("  d_rms_w: nans=%d, min=%f, max=%f\n", nans_rms, min_rms, max_rms);
+
+    // Inspect d_mtp_norm_buf
+    __nv_bfloat16 h_norm[4096];
+    cudaMemcpy(h_norm, state->d_mtp_norm_buf, 4096 * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+    int num_nans = 0, num_infs = 0;
+    float min_v = 1e20f, max_v = -1e20f;
+    for (int i = 0; i < 4096; ++i) {
+        float v = __bfloat162float(h_norm[i]);
+        if (std::isnan(v)) num_nans++;
+        else if (std::isinf(v)) num_infs++;
+        else {
+            if (v < min_v) min_v = v;
+            if (v > max_v) max_v = v;
+        }
+    }
+    printf("  d_mtp_norm_buf[0]: nans=%d, infs=%d, min=%f, max=%f\n", num_nans, num_infs, min_v, max_v);
+}
+
+static void check_bf16_buf(const char* label, const __nv_bfloat16* d_buf, int count) {
+    __nv_bfloat16* h = (__nv_bfloat16*)malloc(count * sizeof(__nv_bfloat16));
+    cudaMemcpy(h, d_buf, count * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+    int nans = 0, infs = 0, zeroes = 0;
+    float min_v = 1e20f, max_v = -1e20f;
+    for (int i = 0; i < count; ++i) {
+        float v = __bfloat162float(h[i]);
+        if (std::isnan(v)) nans++;
+        else if (std::isinf(v)) infs++;
+        else {
+            if (v == 0.0f) zeroes++;
+            if (v < min_v) min_v = v;
+            if (v > max_v) max_v = v;
+        }
+    }
+    printf("  [%-25s] count=%d, nans=%d, infs=%d, zeroes=%d, min=%f, max=%f\n",
+           label, count, nans, infs, zeroes, min_v, max_v);
+    free(h);
+}
+
+extern "C" void qwen35_engine_trace_layer0(void* handle) {
+    Qwen35EngineState* state = (Qwen35EngineState*)handle;
+    if (!state) return;
+    int B = state->config.batch_size;
+    int n_cand = state->mtp_lookahead_k + 1;
+    int M = n_cand * B;
+
+    printf("\n=== TRACING LAYER 0 EXECUTION (M=%d, B=%d) ===\n", M, B);
+
+    // 0. Initial d_hidden_states
+    check_bf16_buf("0. d_hidden_states", state->d_hidden_states, B * 4096);
+
+    // 1. mtp_init_hidden_states_kernel
+    mtp_init_hidden_states_kernel<<<dim3(n_cand, B), 128, 0, state->stream>>>(
+        state->d_hidden_states, state->d_mtp_hidden_states, B, n_cand);
+    cudaStreamSynchronize(state->stream);
+    check_bf16_buf("1. d_mtp_hidden_states", state->d_mtp_hidden_states, M * 4096);
+
+    // 2. Pre-Attention RMSNorm
+    const float* attn_norm_w = (state->d_layer_norms != nullptr) ? state->d_layer_norms : state->d_rms_w;
+    fast_rmsnorm_vectorized_kernel<<<M, 128, 0, state->stream>>>(
+        state->d_mtp_hidden_states, attn_norm_w, state->d_mtp_norm_buf, M, 4096);
+    cudaStreamSynchronize(state->stream);
+    check_bf16_buf("2. d_mtp_norm_buf (pre-att)", state->d_mtp_norm_buf, M * 4096);
+
+    // 3. QKV Projection GEMM
+    const uint4* qkv_w = state->d_dummy_weights;
+    w4a16_gemm_mtp_quad_hmma_kernel<1, false><<<96, 256, 0, state->stream>>>(
+        state->d_mtp_norm_buf, qkv_w, state->d_scales, state->d_mins,
+        nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 12288, 1);
+    cudaStreamSynchronize(state->stream);
+    check_bf16_buf("3. d_mtp_qkv_gate_buf", state->d_mtp_qkv_gate_buf, M * 12288);
+
+    // 4. Depthwise Conv1D
+    const float* l_conv_w = state->d_conv_weights;
+    const float* l_conv_b = state->d_conv_bias;
+    __nv_bfloat16* l_conv_state = state->d_conv_state;
+    mtp_causal_conv1d_silu_kernel<<<dim3(64, B), 128, 0, state->stream>>>(
+        state->d_mtp_qkv_gate_buf, l_conv_state, l_conv_w, l_conv_b,
+        state->d_mtp_qkv_gate_buf, B, 8192, n_cand);
+    cudaStreamSynchronize(state->stream);
+    check_bf16_buf("4. post-conv1d silu", state->d_mtp_qkv_gate_buf, M * 8192);
+
+    // 5. DeltaNet SSM
+    const float* l_ssm_a = state->d_ssm_a;
+    const float* l_ssm_dt = state->d_ssm_bias;
+    const float* l_ssm_norm = state->d_ssm_norm_w;
+    fused_gated_deltanet_mtp_verify_kernel<<<dim3(32, B), 128, 0, state->stream>>>(
+        state->d_mtp_qkv_gate_buf, state->d_mtp_qkv_gate_buf + 4096,
+        l_ssm_a, l_ssm_dt, l_ssm_norm,
+        state->d_state_arena_fp8, nullptr,
+        state->d_mtp_norm_buf, B, n_cand);
+    cudaStreamSynchronize(state->stream);
+    check_bf16_buf("5. post-deltanet ssm", state->d_mtp_norm_buf, M * 4096);
+
+    // 6. Out Projection GEMM
+    const uint4* out_w = state->d_dummy_weights + (24ULL * 1024ULL * 1024ULL / sizeof(uint4));
+    w4a16_gemm_mtp_quad_hmma_kernel<1, false><<<32, 256, 0, state->stream>>>(
+        state->d_mtp_norm_buf, out_w, state->d_scales, state->d_mins,
+        nullptr, state->d_mtp_qkv_gate_buf, nullptr, M, 4096, 4096, 1);
+    cudaStreamSynchronize(state->stream);
+    check_bf16_buf("6. post-out proj", state->d_mtp_qkv_gate_buf, M * 4096);
+
+    // 7. Post-Attention: Residual Add + MLP RMSNorm
+    const float* post_attn_norm_w = (state->d_layer_norms != nullptr) ? (state->d_layer_norms + 4096) : state->d_rms_w;
+    fused_residual_rmsnorm_vecload_kernel<<<M, 128, 0, state->stream>>>(
+        state->d_mtp_hidden_states, state->d_mtp_qkv_gate_buf, post_attn_norm_w, state->d_mtp_norm_buf, M, 4096);
+    cudaStreamSynchronize(state->stream);
+    check_bf16_buf("7. post-attn rmsnorm", state->d_mtp_norm_buf, M * 4096);
+    check_bf16_buf("7b. hidden after attn", state->d_mtp_hidden_states, M * 4096);
+
+    // 8. Gate+Up GEMM
+    const uint4* gate_up_w = state->d_dummy_weights + (32ULL * 1024ULL * 1024ULL / sizeof(uint4));
+    w4a16_gemm_mtp_quad_hmma_kernel<1, false><<<192, 256, 0, state->stream>>>(
+        state->d_mtp_norm_buf, gate_up_w, state->d_scales, state->d_mins,
+        state->d_mtp_gemm_accum, nullptr, nullptr, M, 4096, 24576, 1);
+    cudaStreamSynchronize(state->stream);
+
+    // 9. SwiGLU
+    fast_swiglu_inplace_vectorized_kernel<<<(M * 12288 / 8 + 255) / 256, 256, 0, state->stream>>>(
+        state->d_mtp_gemm_accum, state->d_mtp_mlp_intermediate, M, 12288);
+    cudaStreamSynchronize(state->stream);
+    check_bf16_buf("9. post-swiglu", state->d_mtp_mlp_intermediate, M * 12288);
+
+    // 10. Down GEMM
+    const uint4* down_w = state->d_dummy_weights + (80ULL * 1024ULL * 1024ULL / sizeof(uint4));
+    w4a16_gemm_mtp_quad_hmma_kernel<1, false><<<64, 256, 0, state->stream>>>(
+        state->d_mtp_mlp_intermediate, down_w, state->d_scales, state->d_mins,
+        state->d_mtp_gemm_accum, nullptr, nullptr, M, 12288, 4096, 2);
+    cudaStreamSynchronize(state->stream);
+
+    // Check d_mtp_gemm_accum slice 0 and slice 1
+    float* h_accum = (float*)malloc(2 * M * 4096 * sizeof(float));
+    cudaMemcpy(h_accum, state->d_mtp_gemm_accum, 2 * M * 4096 * sizeof(float), cudaMemcpyDeviceToHost);
+    for (int s = 0; s < 2; ++s) {
+        for (int r = 0; r < M; ++r) {
+            float min_s = 1e20f, max_s = -1e20f;
+            int n_nan = 0, n_inf = 0;
+            for (int c = 0; c < 4096; ++c) {
+                float v = h_accum[s * M * 4096 + r * 4096 + c];
+                if (std::isnan(v)) n_nan++;
+                else if (std::isinf(v)) n_inf++;
+                else { if (v < min_s) min_s = v; if (v > max_s) max_s = v; }
+            }
+            printf("  [accum slice %d, row %d] nans=%d, infs=%d, min=%f, max=%f\n", s, r, n_nan, n_inf, min_s, max_s);
+        }
+    }
+    free(h_accum);
+
+    // 11. Post-FFN: Residual Add + Next RMSNorm
+    const float* next_norm_w = (state->d_layer_norms != nullptr) ? (state->d_layer_norms + 2 * 4096) : state->d_rms_w;
+    fused_splitk2_residual_rmsnorm_kernel<<<M, 128, 0, state->stream>>>(
+        state->d_mtp_hidden_states, state->d_mtp_gemm_accum, next_norm_w, state->d_mtp_norm_buf, M, 4096);
+    cudaStreamSynchronize(state->stream);
+    check_bf16_buf("11. post-ffn rmsnorm", state->d_mtp_norm_buf, M * 4096);
+    check_bf16_buf("11b. hidden after ffn", state->d_mtp_hidden_states, M * 4096);
+    printf("=== END LAYER 0 TRACE ===\n\n");
 }
 
 
@@ -3244,6 +3645,10 @@ void qwen35_engine_destroy(void* handle) {
     CHECK_CUDA(cudaFree(state->d_ssm_a));
     CHECK_CUDA(cudaFree(state->d_ssm_bias));
     CHECK_CUDA(cudaFree(state->d_ssm_norm_w));
+    if (state->d_layer_norms) CHECK_CUDA(cudaFree(state->d_layer_norms));
+    if (state->d_conv_weights) CHECK_CUDA(cudaFree(state->d_conv_weights));
+    if (state->d_gqa_q_norm) CHECK_CUDA(cudaFree(state->d_gqa_q_norm));
+    if (state->d_gqa_k_norm) CHECK_CUDA(cudaFree(state->d_gqa_k_norm));
 
     CHECK_CUDA(cudaFree(state->d_dummy_weights));
     CHECK_CUDA(cudaFree(state->d_lm_head_weights));

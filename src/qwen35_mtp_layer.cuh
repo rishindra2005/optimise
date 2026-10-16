@@ -53,15 +53,16 @@ __device__ __forceinline__ float sigmoid(float x) {
 #ifndef UNPACK_4BIT_BF16_FAST_DEFINED
 #define UNPACK_4BIT_BF16_FAST_DEFINED
 __device__ __forceinline__ __nv_bfloat162 unpack_4bit_bf16_fast(uint32_t packed_nibbles) {
-    const uint32_t magic = 0x43004300; // 128.0 in BF16
-    const uint32_t mask  = 0x000F000F;
+    const uint32_t magic     = 0x43004300; // 128.0 in BF16
+    const uint32_t magic_sub = 0x43084308; // 136.0 in BF16 (128 + 8) -> maps nibble to [-8, +7]
+    const uint32_t mask      = 0x000F000F;
     uint32_t biased;
     asm("lop3.b32 %0, %1, %2, %3, 0xEC;\n"
         : "=r"(biased)
         : "r"(packed_nibbles), "r"(magic), "r"(mask));
     __nv_bfloat162 biased_h = *reinterpret_cast<__nv_bfloat162*>(&biased);
-    __nv_bfloat162 magic_h = *reinterpret_cast<const __nv_bfloat162*>(&magic);
-    return __hsub2(biased_h, magic_h);
+    __nv_bfloat162 sub_h    = *reinterpret_cast<const __nv_bfloat162*>(&magic_sub);
+    return __hsub2(biased_h, sub_h);
 }
 
 __device__ __forceinline__ __nv_bfloat162 unpack_4bit_bf16_biased_fast(uint32_t packed_nibbles) {
@@ -329,7 +330,7 @@ __global__ void __launch_bounds__(256, 2) w4a16_mtp_top_vocab_argmax_kernel(
     __syncthreads();
 
     float block_h_sum = s_h_sum;
-    float bias_sub = 128.0f * block_h_sum;
+    float bias_sub = 136.0f * block_h_sum;
 
     float best_val = -1e20f;
     int32_t best_tok = 0;
@@ -784,7 +785,7 @@ __global__ void __launch_bounds__(256, 2) w4a16_bare_metal_mtp_draft_kernel(
 
         // Step 2: LM Head Shortlist Argmax
         float block_h_sum = s_h_sum;
-        float bias_sub = 128.0f * block_h_sum;
+        float bias_sub = 136.0f * block_h_sum;
 
         float best_val = -1e20f;
         int32_t best_tok = (cur_tok + k_pos + 1) % 248320;

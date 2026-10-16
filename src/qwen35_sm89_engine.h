@@ -38,6 +38,14 @@ void qwen35_engine_decode_step_with_tokens(
     float* h_logits,
     int32_t* h_token_ids_out);
 
+// Set hidden states directly from input embeddings
+void qwen35_engine_set_hidden_states(
+    void* handle,
+    const __nv_bfloat16* h_hidden_states);
+
+void qwen35_engine_debug_mtp_buffers(void* handle);
+void qwen35_engine_trace_layer0(void* handle);
+
 // Benchmarking step: runs captured cudaGraphExec_t directly on GPU
 float qwen35_engine_benchmark_graph(void* handle, int num_steps);
 float qwen35_engine_benchmark_graph_dual(void* handle, int num_steps, float* out_wall_ms);

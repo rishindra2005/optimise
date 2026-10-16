@@ -45,8 +45,8 @@ def test_bare_metal_mtp():
         assert handle is not None, "Failed to initialize engine"
 
         token_ids = np.array([100 + i for i in range(B)], dtype=np.int32)
-        draft_tokens_out = np.zeros(B * 3, dtype=np.int32)
-        accepted_tokens = np.zeros(4 * B, dtype=np.int32)
+        draft_tokens_out = np.zeros(B * 4, dtype=np.int32)
+        accepted_tokens = np.zeros(5 * B, dtype=np.int32)
         num_accepted = np.zeros(B, dtype=np.int32)
 
         c_token_ids = token_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))

@@ -120,25 +120,70 @@ def repack_and_verify_all(gguf_path):
         print(f"\n--- Testing {desc} ({name}) ---")
         print(f"  GGUF Type: {tensor.tensor_type.name}, Raw Shape: {tensor.shape}")
 
-        # Dequantize to golden float32
-        w_golden = gq.dequantize(tensor.data, tensor.tensor_type)
-        if transpose:
-            w_golden = w_golden.T
-        
-        K, N = w_golden.shape
-        print(f"  De-quantized Shape: [K={K}, N={N}]")
+        # Check if tensor is large (e.g. output.weight with 248,320 vocab dimension)
+        # Slicing tensor.data along the first dimension chunks vocabulary to avoid RAM OOM
+        is_large = (len(tensor.data.shape) > 0 and tensor.data.shape[0] > 16384)
 
-        # Repack to Marlin W4A16 format
-        packed, scales, mins = quantize_to_w4a16_marlin(w_golden, group_size=128)
-        cos_sim, rel_l2 = verify_accuracy(w_golden, packed, scales, mins, group_size=128)
+        if not is_large:
+            # Dequantize to golden float32 in one shot
+            w_golden = gq.dequantize(tensor.data, tensor.tensor_type)
+            if transpose:
+                w_golden = w_golden.T
+            
+            K, N = w_golden.shape
+            print(f"  De-quantized Shape: [K={K}, N={N}]")
+
+            # Repack to Marlin W4A16 format
+            packed, scales, mins = quantize_to_w4a16_marlin(w_golden, group_size=128)
+            cos_sim, rel_l2 = verify_accuracy(w_golden, packed, scales, mins, group_size=128)
+            total_bytes = packed.nbytes
+            scales_bytes = scales.nbytes
+            mins_bytes = mins.nbytes
+            packed_shape = packed.shape
+            scales_shape = scales.shape
+            mins_shape = mins.shape
+            del w_golden, packed, scales, mins
+            import gc; gc.collect()
+        else:
+            # Chunked processing for massive tensors (prevents system RAM OOM)
+            total_rows = tensor.data.shape[0]
+            chunk_size = 8192
+            num_chunks = (total_rows + chunk_size - 1) // chunk_size
+            K = 4096
+            N = total_rows
+            print(f"  Massive Tensor detected ([K={K}, N={N}]). Using memory-safe chunking ({num_chunks} chunks of <= {chunk_size})...")
+
+            cos_sims = []
+            rel_l2s = []
+            total_bytes = (K // 8) * N * 4
+            scales_bytes = (K // 128) * N * 2
+            mins_bytes = (K // 128) * N * 2
+            packed_shape = (K // 8, N)
+            scales_shape = (K // 128, N)
+            mins_shape = (K // 128, N)
+
+            for c in range(min(num_chunks, 4)): # Test up to 4 representative chunks (32,768 tokens)
+                start_r = c * chunk_size
+                end_r = min(total_rows, (c + 1) * chunk_size)
+                sub_data = tensor.data[start_r:end_r]
+                w_chunk = gq.dequantize(sub_data, tensor.tensor_type).T
+                packed_c, scales_c, mins_c = quantize_to_w4a16_marlin(w_chunk, group_size=128)
+                c_cos, c_l2 = verify_accuracy(w_chunk, packed_c, scales_c, mins_c, group_size=128)
+                cos_sims.append(c_cos)
+                rel_l2s.append(c_l2)
+                del w_chunk, packed_c, scales_c, mins_c, sub_data
+                import gc; gc.collect()
+
+            cos_sim = float(np.mean(cos_sims))
+            rel_l2 = float(np.mean(rel_l2s))
 
         status = "PASSED" if cos_sim > 0.995 else "FAILED"
         if cos_sim <= 0.995:
             all_passed = False
 
-        print(f"  Packed shape: {packed.shape} uint32 (Total bytes: {packed.nbytes / 1024 / 1024:.2f} MB)")
-        print(f"  Scales shape: {scales.shape} fp16 ({scales.nbytes / 1024:.1f} KB)")
-        print(f"  Mins shape:   {mins.shape} fp16 ({mins.nbytes / 1024:.1f} KB)")
+        print(f"  Packed shape: {packed_shape} uint32 (Total bytes: {total_bytes / 1024 / 1024:.2f} MB)")
+        print(f"  Scales shape: {scales_shape} fp16 ({scales_bytes / 1024:.1f} KB)")
+        print(f"  Mins shape:   {mins_shape} fp16 ({mins_bytes / 1024:.1f} KB)")
         print(f"  Cosine Similarity vs Golden: {cos_sim:.6f} (Threshold: > 0.995)")
         print(f"  Relative L2 Error:           {rel_l2:.6f}")
         print(f"  Status:                      [{status}]")

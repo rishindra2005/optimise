@@ -19,7 +19,7 @@
 #ifndef QWEN35_ACTIVATIONS_DEFINED
 #define QWEN35_ACTIVATIONS_DEFINED
 __device__ __forceinline__ float silu(float x) {
-    return x / (1.0f + expf(-x));
+    return __fdividef(x, 1.0f + __expf(-x));
 }
 
 __device__ __forceinline__ float sigmoid(float x) {
@@ -984,35 +984,41 @@ __global__ void fast_swiglu_inplace_vectorized_kernel(
     __nv_bfloat16* __restrict__ out,         // [B, ffn_dim] (BF16 output)
     int B, int ffn_dim)
 {
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    int total_vecs = (B * ffn_dim) / 8; // 8 BF16 elements per thread = 128 bits
-    if (tid < total_vecs) {
-        int idx = tid * 8;
-        int b = idx / ffn_dim;
-        int i = idx % ffn_dim;
-
-        int gate_offset = b * (2 * ffn_dim) + i;
-        int up_offset = gate_offset + ffn_dim;
-
-        // Two 128-bit float4 loads for gate and up
-        float4 g0 = *reinterpret_cast<const float4*>(&gate_up_accum[gate_offset]);
-        float4 g1 = *reinterpret_cast<const float4*>(&gate_up_accum[gate_offset + 4]);
-        float4 u0 = *reinterpret_cast<const float4*>(&gate_up_accum[up_offset]);
-        float4 u1 = *reinterpret_cast<const float4*>(&gate_up_accum[up_offset + 4]);
-
-        __nv_bfloat162 out_p[4];
-        out_p[0] = make_bfloat162(__float2bfloat16(silu(g0.x) * u0.x),
-                                  __float2bfloat16(silu(g0.y) * u0.y));
-        out_p[1] = make_bfloat162(__float2bfloat16(silu(g0.z) * u0.z),
-                                  __float2bfloat16(silu(g0.w) * u0.w));
-        out_p[2] = make_bfloat162(__float2bfloat16(silu(g1.x) * u1.x),
-                                  __float2bfloat16(silu(g1.y) * u1.y));
-        out_p[3] = make_bfloat162(__float2bfloat16(silu(g1.z) * u1.z),
-                                  __float2bfloat16(silu(g1.w) * u1.w));
-
-        // Single 128-bit uint4 store (16 bytes = 8 BF16 elements)
-        *reinterpret_cast<uint4*>(&out[idx]) = *reinterpret_cast<uint4*>(out_p);
+    int b, i;
+    int total_vecs_per_row = ffn_dim / 8;
+    if (gridDim.y > 1) {
+        b = blockIdx.y;
+        int col_vec = blockIdx.x * blockDim.x + threadIdx.x;
+        if (b >= B || col_vec >= total_vecs_per_row) return;
+        i = col_vec * 8;
+    } else {
+        int tid = blockIdx.x * blockDim.x + threadIdx.x;
+        int total_vecs = B * total_vecs_per_row;
+        if (tid >= total_vecs) return;
+        b = tid / total_vecs_per_row;
+        i = (tid % total_vecs_per_row) * 8;
     }
+
+    int gate_offset = b * (2 * ffn_dim) + i;
+    int up_offset = gate_offset + ffn_dim;
+
+    float4 g0 = *reinterpret_cast<const float4*>(&gate_up_accum[gate_offset]);
+    float4 g1 = *reinterpret_cast<const float4*>(&gate_up_accum[gate_offset + 4]);
+    float4 u0 = *reinterpret_cast<const float4*>(&gate_up_accum[up_offset]);
+    float4 u1 = *reinterpret_cast<const float4*>(&gate_up_accum[up_offset + 4]);
+
+    __nv_bfloat162 out_p[4];
+    out_p[0] = make_bfloat162(__float2bfloat16(silu(g0.x) * u0.x),
+                              __float2bfloat16(silu(g0.y) * u0.y));
+    out_p[1] = make_bfloat162(__float2bfloat16(silu(g0.z) * u0.z),
+                              __float2bfloat16(silu(g0.w) * u0.w));
+    out_p[2] = make_bfloat162(__float2bfloat16(silu(g1.x) * u1.x),
+                              __float2bfloat16(silu(g1.y) * u1.y));
+    out_p[3] = make_bfloat162(__float2bfloat16(silu(g1.z) * u1.z),
+                              __float2bfloat16(silu(g1.w) * u1.w));
+
+    int out_idx = b * ffn_dim + i;
+    *reinterpret_cast<uint4*>(&out[out_idx]) = *reinterpret_cast<uint4*>(out_p);
 }
 
 // In-place BF16 SwiGLU: processes gate_up buffer in-place
@@ -1700,7 +1706,7 @@ __global__ void fast_gqa_grouped_splitkv_fp8_kernel(
             if (page_size == 64) {
                 int p_idx = cur_token >> 6;
                 int in_p = cur_token & 63;
-                int pid = s_page_table[p_idx];
+                int pid = (p_idx < 128) ? s_page_table[p_idx] : batch_page_table[p_idx];
                 off = ((size_t)pid << 16) + ((size_t)in_p << 10) + ((size_t)kv_head << 8) + (size_t)(chunk_in_tok * 16);
             } else {
                 int p_idx = cur_token / page_size;

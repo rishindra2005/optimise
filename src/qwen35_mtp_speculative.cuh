@@ -95,15 +95,16 @@ __device__ __forceinline__ uint32_t pack_fp8_4_raw(__nv_fp8_e4m3 b0, __nv_fp8_e4
 #ifndef UNPACK_4BIT_BF16_FAST_DEFINED
 #define UNPACK_4BIT_BF16_FAST_DEFINED
 __device__ __forceinline__ __nv_bfloat162 unpack_4bit_bf16_fast(uint32_t packed_nibbles) {
-    const uint32_t magic = 0x43004300; // 128.0 in BF16
-    const uint32_t mask  = 0x000F000F;
+    const uint32_t magic     = 0x43004300; // 128.0 in BF16
+    const uint32_t magic_sub = 0x43084308; // 136.0 in BF16 (128 + 8) -> maps nibble to [-8, +7]
+    const uint32_t mask      = 0x000F000F;
     uint32_t biased;
     asm("lop3.b32 %0, %1, %2, %3, 0xEC;\n"
         : "=r"(biased)
         : "r"(packed_nibbles), "r"(magic), "r"(mask));
     __nv_bfloat162 biased_h = *reinterpret_cast<__nv_bfloat162*>(&biased);
-    __nv_bfloat162 magic_h = *reinterpret_cast<const __nv_bfloat162*>(&magic);
-    return __hsub2(biased_h, magic_h);
+    __nv_bfloat162 sub_h    = *reinterpret_cast<const __nv_bfloat162*>(&magic_sub);
+    return __hsub2(biased_h, sub_h);
 }
 #endif
 
@@ -330,7 +331,7 @@ __global__ void __launch_bounds__(256, 2) w4a16_mtp_draft_head_kernel(
     // Loop autoregressively across all 3 draft token positions (k_pos = 0, 1, 2)
     for (int k_pos = 0; k_pos < 3; ++k_pos) {
         float block_h_sum = s_h_sum;
-        float bias_sub = 128.0f * block_h_sum;
+        float bias_sub = 136.0f * block_h_sum;
 
         int w_slice = (num_weight_slices > 1) ? k_pos : 0;
         const uint4* dw_u4 = draft_weights + (size_t)w_slice * (512 * (V / 4));
@@ -1461,8 +1462,9 @@ __global__ void mtp_verify_and_commit_state_kernel(
         }
 
         if (ssm_a != nullptr && ssm_dt_bias != nullptr) {
-            float dt = log1pf(expf(ssm_dt_bias[head_idx]));
-            s_alpha = expf(ssm_a[head_idx] * dt);
+            size_t p_idx = (size_t)layer_idx * 32 + head_idx;
+            float dt = log1pf(expf(ssm_dt_bias[p_idx]));
+            s_alpha = expf(ssm_a[p_idx] * dt);
             s_beta = 0.5f;
         } else {
             s_alpha = 1.0f;
