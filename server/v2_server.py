@@ -7,9 +7,14 @@ One scheduler thread owns the engine. Each iteration it
   2. runs one decode step for all B slots (a single CUDA graph),
   3. streams each active slot's new token to its request and frees finished slots.
 
-Decoding is greedy (temperature/top_p are accepted but ignored).
+Sampling: temperature / top_p / top_k / seed per request (temperature 0 = greedy). Parameters left
+out default to Qwen's recommended non-thinking settings (temperature 0.7, top_p 0.8, top_k 20).
 
-Run:  .venv/bin/python server/v2_server.py            (env: Q35_B=32 Q35_CTX=1024 PORT=8010)
+KV cache: one shared paged pool sized to free VRAM (~19k tokens at B=32). A request is admitted only when
+its worst case (prompt + max_tokens) fits in the unreserved part of the pool, so running requests never
+run out of KV pages; per-request context is capped at Q35_CTX.
+
+Run:  .venv/bin/python server/v2_server.py            (env: Q35_B=32 Q35_CTX=4096 PORT=8010)
 """
 import asyncio
 import json
@@ -21,6 +26,8 @@ import uuid
 from collections import deque
 from typing import List, Optional, Union
 
+import random
+
 import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -30,16 +37,25 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools", "v2"))
 from engine import Engine  # noqa: E402
 
+KV_PAGE = 16
+
+
+def kv_need(n_prompt, max_tokens):
+    """Worst-case KV tokens for a request, rounded up to whole pages."""
+    return -(-(n_prompt + max_tokens) // KV_PAGE) * KV_PAGE
+
 HF_SNAPSHOT = os.environ.get(
     "Q35_TOKENIZER",
     "/home/rishi/.cache/huggingface/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a")
 MODEL_NAME = "qwen3.5-9b-v2"
 EOS = {248044, 248046}
+DEFAULT_SAMPLING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20}
 
 
 class Request:
-    def __init__(self, ids, max_tokens, loop):
+    def __init__(self, ids, max_tokens, loop, sampling):
         self.id = uuid.uuid4().hex[:24]
+        self.sampling = sampling  # (temperature, top_k, top_p, seed)
         self.ids = ids
         self.max_tokens = max_tokens
         self.loop = loop
@@ -61,6 +77,8 @@ class Scheduler(threading.Thread):
         self.waiting: deque = deque()
         self.cv = threading.Condition()
         self.slots: List[Optional[Request]] = [None] * B
+        self.reserved = [0] * B
+        self.kv_total = self.E.kv_total()
         self.cur = np.zeros(B, dtype=np.int32)
         self.pos = np.zeros(B, dtype=np.int32)
         self.stats = {"steps": 0, "generated": 0, "prefill_tokens": 0, "decode_s": 0.0, "prefill_s": 0.0,
@@ -76,6 +94,8 @@ class Scheduler(threading.Thread):
         req.finish_reason = reason
         req.emit(None)
         self.slots[b] = None
+        self.reserved[b] = 0
+        self.E.set_sampling(b, 0.0)  # idle slots stay greedy so all-greedy steps use the fused-argmax graph
         self.stats["requests"] += 1
 
     def _admit(self):
@@ -85,9 +105,14 @@ class Scheduler(threading.Thread):
             with self.cv:
                 if not self.waiting:
                     return
+                need = kv_need(len(self.waiting[0].ids), self.waiting[0].max_tokens)
+                if sum(self.reserved) + need > self.kv_total:
+                    return  # FIFO: wait until running requests release KV pages
                 req = self.waiting.popleft()
+            self.reserved[b] = need
             ids = req.ids
             self.E.reset(b)
+            self.E.set_sampling(b, *req.sampling)
             t = time.time()
             if len(ids) > 1:
                 self.E.prefill(b, ids[:-1], 0)
@@ -102,9 +127,17 @@ class Scheduler(threading.Thread):
             with self.cv:
                 while not self.waiting and all(s is None for s in self.slots):
                     self.cv.wait()
+                if all(s is None for s in self.slots) and self.waiting and \
+                        kv_need(len(self.waiting[0].ids), self.waiting[0].max_tokens) > self.kv_total:
+                    self.waiting.popleft().emit(None)  # cannot ever fit (guarded in _make_request too)
+                    continue
             self._admit()
             t = time.time()
-            nxt = self.E.step(self.cur, self.pos)
+            busy = [b for b, r in enumerate(self.slots) if r is not None]
+            if not busy:
+                continue
+            n_active = busy[-1] + 1
+            nxt = self.E.step(self.cur, self.pos, n_active)
             self.stats["decode_s"] += time.time() - t
             self.stats["steps"] += 1
             now = time.time()
@@ -140,6 +173,9 @@ class CompletionRequest(BaseModel):
     max_tokens: int = 256
     stream: bool = False
     temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    top_k: Optional[int] = None
+    seed: Optional[int] = None
 
 
 class ChatMessage(BaseModel):
@@ -153,16 +189,30 @@ class ChatRequest(BaseModel):
     max_tokens: int = 512
     stream: bool = False
     temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    top_k: Optional[int] = None
+    seed: Optional[int] = None
     enable_thinking: bool = False
 
 
-def _make_request(ids, max_tokens):
+def _sampling(body):
+    t = DEFAULT_SAMPLING["temperature"] if body.temperature is None else body.temperature
+    p = DEFAULT_SAMPLING["top_p"] if body.top_p is None else body.top_p
+    k = DEFAULT_SAMPLING["top_k"] if body.top_k is None else body.top_k
+    if t < 0 or not (0 < p <= 1) or k < 0:
+        raise HTTPException(400, "need temperature >= 0, 0 < top_p <= 1, top_k >= 0")
+    seed = random.getrandbits(63) if body.seed is None else body.seed
+    return (float(t), int(k), float(p), int(seed))
+
+
+def _make_request(ids, max_tokens, sampling):
     if not ids:
         raise HTTPException(400, "empty prompt")
-    if len(ids) >= sched.ctx:
-        raise HTTPException(400, f"prompt has {len(ids)} tokens; context limit is {sched.ctx}")
-    max_tokens = max(1, min(max_tokens, sched.ctx - len(ids)))
-    req = Request(ids, max_tokens, asyncio.get_running_loop())
+    limit = min(sched.ctx, sched.kv_total)
+    if len(ids) >= limit:
+        raise HTTPException(400, f"prompt has {len(ids)} tokens; context limit is {limit}")
+    max_tokens = max(1, min(max_tokens, limit - len(ids)))
+    req = Request(ids, max_tokens, asyncio.get_running_loop(), sampling)
     sched.submit(req)
     return req
 
@@ -192,7 +242,8 @@ def _usage(req):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "batch_slots": sched.B, "ctx": sched.ctx,
+    return {"status": "ok", "batch_slots": sched.B, "ctx": sched.ctx, "kv_pool_tokens": sched.kv_total,
+            "kv_reserved_tokens": sum(sched.reserved),
             "active": sum(s is not None for s in sched.slots), "waiting": len(sched.waiting)}
 
 
@@ -213,7 +264,7 @@ def models():
 @app.post("/v1/completions")
 async def completions(body: CompletionRequest):
     ids = body.prompt if isinstance(body.prompt, list) else tokenizer.encode(body.prompt)
-    req = _make_request(ids, body.max_tokens)
+    req = _make_request(ids, body.max_tokens, _sampling(body))
     created = int(time.time())
     if body.stream:
         async def sse():
@@ -237,7 +288,7 @@ async def completions(body: CompletionRequest):
 async def chat(body: ChatRequest):
     prompt = tokenizer.apply_chat_template([m.model_dump() for m in body.messages], add_generation_prompt=True,
                                            tokenize=False, enable_thinking=body.enable_thinking)
-    req = _make_request(tokenizer.encode(prompt), body.max_tokens)
+    req = _make_request(tokenizer.encode(prompt), body.max_tokens, _sampling(body))
     created = int(time.time())
     if body.stream:
         async def sse():
@@ -264,7 +315,7 @@ def main():
     import uvicorn
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(HF_SNAPSHOT)
-    sched = Scheduler(int(os.environ.get("Q35_B", 32)), int(os.environ.get("Q35_CTX", 1024)))
+    sched = Scheduler(int(os.environ.get("Q35_B", 32)), int(os.environ.get("Q35_CTX", 4096)))
     sched.start()
     uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", 8010)),
                 log_level="warning")

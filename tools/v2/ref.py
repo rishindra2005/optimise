@@ -34,28 +34,64 @@ class Weights:
     def f32(self, name):
         return torch.from_numpy(self.raw(name, np.float32).copy()).to(dev)
 
-    def linear(self, h, name, N, K, CT=128):
-        """h @ W^T for packed W4G32 matrix W[N, K], dequantized on GPU in chunks of CT tiles."""
+    def segs(self, name):
+        m = self.raw(name + ".segs", np.int32)
+        return [(int(m[1 + 2 * i]), int(m[2 + 2 * i])) for i in range(int(m[0]))]
+
+    def dequant_tiles(self, name, N, K, t0, t1):
+        """fp32 [rows of tiles t0..t1) on GPU, decoded exactly as the engine kernel does."""
         T, G, SB = N // 32, K // 32, K // 256
-        qw_all = self.raw(name + ".qw", np.int32).reshape(T, G, 32, 4)
-        sm_all = self.raw(name + ".sm", np.uint8).reshape(T, G, 8, 4, 2)
-        dd_all = self.raw(name + ".dd", np.float16).reshape(T, SB, 8, 4, 2)
-        out = []
+        nt = t1 - t0
+        n = nt * 32
+        qw = torch.from_numpy(self.raw(name + ".qw", np.int32).reshape(T, G, 32, 4)[t0:t1].copy()).to(dev)
+        lo = torch.stack([(qw >> (4 * NIB_POS[j])) & 0xF for j in range(8)], dim=-1)  # nt,G,32(lane),4(t),8(j)
+        sm_u8 = self.raw(name + ".sm", np.uint8).reshape(T, G, 8, 4, 2)[t0:t1]
+        dd_all = torch.from_numpy(self.raw(name + ".dd", np.float16).reshape(T, SB, 8, 4, 2)[t0:t1].copy()).to(dev).float()
+        out = torch.empty(n, K, device=dev)
+        start = 0
+        for i, (fmt, end) in enumerate(self.segs(name)):
+            a, b = max(start, t0), min(end, t1)
+            if a < b:
+                sl = slice(a - t0, b - t0)
+                q = lo[sl].clone()
+                if fmt == 5:
+                    hp = torch.from_numpy(self.raw(f"{name}.hp{i}", np.int32).reshape(-1, G, 32)[a - start:b - start].copy()).to(dev)
+                    for t in range(4):
+                        for k in range(4):
+                            q[..., t, 2 * k] += 16 * ((hp >> (8 * t + k)) & 1)
+                            q[..., t, 2 * k + 1] += 16 * ((hp >> (8 * t + 4 + k)) & 1)
+                elif fmt == 6:
+                    hp = torch.from_numpy(self.raw(f"{name}.hp{i}", np.int32).reshape(-1, G, 32, 2)[a - start:b - start].copy()).to(dev)
+                    for t in range(4):
+                        w = hp[..., t // 2]
+                        for k in range(4):
+                            q[..., t, 2 * k] += 16 * ((w >> (16 * (t % 2) + 2 * k)) & 3)
+                            q[..., t, 2 * k + 1] += 16 * ((w >> (16 * (t % 2) + 8 + 2 * k)) & 3)
+                ns = (b - a) * 32
+                qf = q.reshape(b - a, G, 8, 4, 4, 8).permute(0, 4, 2, 1, 3, 5).reshape(ns, K).float()
+                dd = dd_all[sl].permute(0, 3, 2, 1, 4).reshape(ns, SB, 2)
+                if fmt in (4, 5):
+                    sm = torch.from_numpy(sm_u8[a - t0:b - t0].copy()).to(dev).float().permute(0, 3, 2, 1, 4).reshape(ns, G, 2)
+                    sc = dd[:, :, 0].repeat_interleave(8, 1) * sm[:, :, 0]
+                    of = dd[:, :, 1].repeat_interleave(8, 1) * sm[:, :, 1]
+                    w = (qf.view(ns, G, 32) * sc[..., None] - of[..., None]).view(ns, K)
+                else:
+                    sm = torch.from_numpy(sm_u8[a - t0:b - t0].copy().view(np.int8)).to(dev).float().permute(0, 3, 2, 1, 4).reshape(ns, G * 2)
+                    sc = dd[:, :, 0].repeat_interleave(16, 1) * sm
+                    w = ((qf - 32).view(ns, G * 2, 16) * sc[..., None]).view(ns, K)
+                out[(a - t0) * 32:(b - t0) * 32] = w
+            start = end
+        return out
+
+    def linear(self, h, name, N, K, CT=128):
+        """h @ W^T for a packed matrix W[N, K], dequantized on GPU in chunks of CT tiles."""
+        T = N // 32
+        outs = []
         for t0 in range(0, T, CT):
-            t1 = min(T, t0 + CT); n = (t1 - t0) * 32
-            qw = torch.from_numpy(qw_all[t0:t1].copy()).to(dev)
-            sm = torch.from_numpy(sm_all[t0:t1].copy()).to(dev).float()
-            dd = torch.from_numpy(dd_all[t0:t1].copy()).to(dev).float()
-            q = torch.stack([(qw >> (4 * NIB_POS[j])) & 0xF for j in range(8)], dim=-1)
-            q = q.reshape(t1 - t0, G, 8, 4, 4, 8).permute(0, 4, 2, 1, 3, 5).reshape(n, K).float()
-            sm = sm.permute(0, 3, 2, 1, 4).reshape(n, G, 2)
-            dd = dd.permute(0, 3, 2, 1, 4).reshape(n, SB, 2)
-            s = dd[:, :, 0].repeat_interleave(8, 1) * sm[:, :, 0]
-            o = dd[:, :, 1].repeat_interleave(8, 1) * sm[:, :, 1]
-            w = (q.view(n, G, 32) * s[..., None] - o[..., None]).view(n, K)
-            out.append(h @ w.T)
-            del q, w
-        return torch.cat(out, -1)
+            w = self.dequant_tiles(name, N, K, t0, min(T, t0 + CT))
+            outs.append(h @ w.T)
+            del w
+        return torch.cat(outs, -1)
 
     def embed(self, toks):
         e = torch.from_numpy(self.emb[toks].astype(np.int32) << 16).to(dev)
