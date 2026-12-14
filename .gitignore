@@ -43,6 +43,7 @@ tools/*
 !tools/*.py
 !tools/*.md
 !tools/.gitkeep
+!tools/v2/
 
 # Archives
 *.tar.gz
