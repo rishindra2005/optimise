@@ -14,7 +14,12 @@ KV cache: one shared paged pool sized to free VRAM (~19k tokens at B=32). A requ
 its worst case (prompt + max_tokens) fits in the unreserved part of the pool, so running requests never
 run out of KV pages; per-request context is capped at Q35_CTX.
 
-Run:  .venv/bin/python server/v2_server.py            (env: Q35_B=32 Q35_CTX=4096 PORT=8010)
+Run:  .venv/bin/python server/v2_server.py            (env: Q35_B=16 Q35_CTX=4096 Q35_MTP=1 PORT=8010)
+
+Profiles (RTX 4070 Laptop 8 GB):
+  default  Q35_B=16 (MTP on)    ~2x faster per user at low load, ~760 tok/s at 16 users, ~18k KV tokens
+  batch    Q35_B=32 Q35_MTP=0   highest throughput with long contexts: ~860 tok/s at 32 users, ~23k KV tokens
+  short    Q35_B=32 (MTP on)    >1000 tok/s engine-side, but only ~5k KV tokens shared by all requests
 """
 import asyncio
 import json
@@ -35,14 +40,14 @@ from pydantic import BaseModel
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools", "v2"))
-from engine import Engine  # noqa: E402
+from engine import Engine, KVFull  # noqa: E402
 
 KV_PAGE = 16
 
 
 def kv_need(n_prompt, max_tokens):
-    """Worst-case KV tokens for a request, rounded up to whole pages."""
-    return -(-(n_prompt + max_tokens) // KV_PAGE) * KV_PAGE
+    """Worst-case KV tokens for a request (+4 for speculative draft rows), rounded up to whole pages."""
+    return -(-(n_prompt + max_tokens + 4) // KV_PAGE) * KV_PAGE
 
 HF_SNAPSHOT = os.environ.get(
     "Q35_TOKENIZER",
@@ -78,7 +83,10 @@ class Scheduler(threading.Thread):
         self.cv = threading.Condition()
         self.slots: List[Optional[Request]] = [None] * B
         self.reserved = [0] * B
-        self.kv_total = self.E.kv_total()
+        # idle slots inside a batch bucket sit at position 0 and hold one KV page each (not reserved)
+        self.kv_total = self.E.kv_total() - B * KV_PAGE
+        # MTP speculative decoding (identical output; draft count chosen per step from batch size + acceptance)
+        self.spec = self.E.spec_info()[0] and os.environ.get("Q35_SPEC", "1") != "0"
         self.cur = np.zeros(B, dtype=np.int32)
         self.pos = np.zeros(B, dtype=np.int32)
         self.stats = {"steps": 0, "generated": 0, "prefill_tokens": 0, "decode_s": 0.0, "prefill_s": 0.0,
@@ -95,6 +103,8 @@ class Scheduler(threading.Thread):
         req.emit(None)
         self.slots[b] = None
         self.reserved[b] = 0
+        self.E.reset(b)                 # release KV pages now, not when the slot is reused
+        self.cur[b], self.pos[b] = 0, 0
         self.E.set_sampling(b, 0.0)  # idle slots stay greedy so all-greedy steps use the fused-argmax graph
         self.stats["requests"] += 1
 
@@ -137,28 +147,40 @@ class Scheduler(threading.Thread):
             if not busy:
                 continue
             n_active = busy[-1] + 1
-            nxt = self.E.step(self.cur, self.pos, n_active)
+            try:
+                if self.spec:
+                    emitted = self.E.spec_step(self.cur, self.pos, n_active)
+                else:
+                    nxt = self.E.step(self.cur, self.pos, n_active)
+                    emitted = [[int(t)] for t in nxt]
+            except KVFull as e:  # should not happen with reservations; end that request instead of dying
+                if self.slots[e.slot] is not None:
+                    self._finish(e.slot, "length")
+                else:
+                    self.E.reset(e.slot)
+                    self.cur[e.slot], self.pos[e.slot] = 0, 0
+                continue
             self.stats["decode_s"] += time.time() - t
             self.stats["steps"] += 1
             now = time.time()
             for b, req in enumerate(self.slots):
                 if req is None:
                     continue
-                tok = int(nxt[b])
                 if req.t_first is None:
                     req.t_first = now
-                if tok in EOS:
-                    self._finish(b, "stop")
-                    continue
-                req.out.append(tok)
-                req.emit(tok)
-                self.stats["generated"] += 1
-                self.cur[b] = tok
-                self.pos[b] += 1
-                if len(req.out) >= req.max_tokens:
-                    self._finish(b, "length")
-                elif self.pos[b] >= self.ctx:
-                    self._finish(b, "length")
+                for tok in emitted[b]:
+                    tok = int(tok)
+                    if tok in EOS:
+                        self._finish(b, "stop")
+                        break
+                    req.out.append(tok)
+                    req.emit(tok)
+                    self.stats["generated"] += 1
+                    self.cur[b] = tok
+                    self.pos[b] += 1
+                    if len(req.out) >= req.max_tokens or self.pos[b] >= self.ctx:
+                        self._finish(b, "length")
+                        break
 
 
 # ------------------------------------------------------------------------------------------
@@ -253,6 +275,8 @@ def metrics():
     s["decode_tok_per_s"] = s["generated"] / s["decode_s"] if s["decode_s"] else 0.0
     s["ms_per_step"] = 1000 * s["decode_s"] / s["steps"] if s["steps"] else 0.0
     s["prefill_tok_per_s"] = s["prefill_tokens"] / s["prefill_s"] if s["prefill_s"] else 0.0
+    has, k, alpha = sched.E.spec_info()
+    s["speculative"] = {"enabled": sched.spec, "last_k": k, "acceptance": [round(x, 3) for x in alpha]}
     return s
 
 
@@ -315,7 +339,7 @@ def main():
     import uvicorn
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(HF_SNAPSHOT)
-    sched = Scheduler(int(os.environ.get("Q35_B", 32)), int(os.environ.get("Q35_CTX", 4096)))
+    sched = Scheduler(int(os.environ.get("Q35_B", 16)), int(os.environ.get("Q35_CTX", 4096)))
     sched.start()
     uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", 8010)),
                 log_level="warning")

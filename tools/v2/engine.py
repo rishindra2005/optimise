@@ -42,6 +42,10 @@ class Engine:
         L.q35_bench.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.q35_vram.restype = ctypes.c_size_t
         L.q35_vram.argtypes = [ctypes.c_void_p]
+        L.q35_spec_step.restype = ctypes.c_int
+        L.q35_spec_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ip, ip, ctypes.c_int, ip, ip]
+        L.q35_spec_info.restype = ctypes.c_int
+        L.q35_spec_info.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         self.B, self.ctx = B, ctx
         self.h = L.q35_create(data.encode(), B, ctx, kv_tokens)
         if not self.h:
@@ -60,6 +64,28 @@ class Engine:
         if rc:
             raise KVFull(-rc - 1)
         return o
+
+    RMAX = 5
+
+    def spec_step(self, toks, pos, n=None, k=-1):
+        """Speculative step (MTP drafts + verify) for slots [0, n); k=-1 picks the draft count automatically.
+        Returns a list (one per slot, B entries) of emitted token lists: each has 1..k+1 tokens, and its last token
+        is the next input at position pos + len.  Output is identical to plain decoding."""
+        t = np.ascontiguousarray(toks, dtype=np.int32)
+        p = np.ascontiguousarray(pos, dtype=np.int32)
+        out = np.zeros(self.B * self.RMAX, dtype=np.int32)
+        cnt = np.zeros(self.B, dtype=np.int32)
+        rc = self.lib.q35_spec_step(self.h, self.B if n is None else int(n), t, p, int(k), out, cnt)
+        if rc:
+            raise KVFull(-rc - 1)
+        return [list(out[b * self.RMAX: b * self.RMAX + cnt[b]]) if cnt[b] else [] for b in range(self.B)]
+
+    def spec_info(self):
+        """-> (has_mtp, last_k, acceptance estimates per draft position)"""
+        a = np.zeros(4, dtype=np.float32)
+        k = ctypes.c_int(0)
+        has = self.lib.q35_spec_info(self.h, a.ctypes.data, ctypes.byref(k))
+        return bool(has), k.value, a.tolist()
 
     def kv_free(self):
         return self.lib.q35_kv_free_tokens(self.h)

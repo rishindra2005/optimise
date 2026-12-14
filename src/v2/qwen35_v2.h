@@ -15,6 +15,11 @@ void q35_reset_slot(void* h, int slot);
 int q35_step(void* h, const int* tok, const int* pos, int* out);
 // Same, but only slots [0, n) are computed (n rounded up to 1,2,4,8,16,24,32,..): cheaper when few slots are busy.
 int q35_step_n(void* h, int n, const int* tok, const int* pos, int* out);
+// Speculative decoding with the MTP draft head (needs data/v2/mtp.bin). Slots [0, n); k < 0 = automatic.
+// out_tok has B * Q35_RMAX entries (slot b's tokens at b * Q35_RMAX), out_cnt has B entries.
+#define Q35_RMAX 5
+int q35_spec_step(void* h, int n, const int* tok, const int* pos, int k, int* out_tok, int* out_cnt);
+int q35_spec_info(void* h, float* alpha, int* last_k);
 // KV pool accounting (tokens). q35_reset_slot returns a slot's pages to the pool.
 int q35_kv_free_tokens(void* h);
 int q35_kv_total_tokens(void* h);

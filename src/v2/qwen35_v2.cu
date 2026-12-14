@@ -299,7 +299,8 @@ __global__ void __launch_bounds__(256, (MT <= 2 ? 2 : 1)) k_gemm_w4g32(const __h
     }
 }
 
-__global__ void k_argmax(const float2* __restrict__ cand, int ncand, int* __restrict__ out) {
+__global__ void k_argmax(const float2* __restrict__ cand, int ncand, int* __restrict__ out,
+                         const int* __restrict__ map = nullptr) {
     const int row = blockIdx.x;
     const float2* c = cand + (size_t)row * ncand;
     float best = -INFINITY;
@@ -325,7 +326,7 @@ __global__ void k_argmax(const float2* __restrict__ cand, int ncand, int* __rest
         bi = si[0];
         for (int i = 1; i < (int)(blockDim.x >> 5); ++i)
             if (sv[i] > best || (sv[i] == best && si[i] < bi)) { best = sv[i]; bi = si[i]; }
-        out[row] = bi;
+        out[row] = map ? map[bi] : bi;
     }
 }
 
@@ -381,13 +382,13 @@ __global__ void __launch_bounds__(1024) k_sample(const float* __restrict__ logit
                                                  const float* __restrict__ temp, const int* __restrict__ topk,
                                                  const float* __restrict__ topp,
                                                  const unsigned long long* __restrict__ seed,
-                                                 const int* __restrict__ pos_arr, int pslot,
+                                                 const int* __restrict__ pos_arr, int pslot, int R,
                                                  float2* __restrict__ scratch, int* __restrict__ out) {
     __shared__ float sv[32];
     __shared__ int si[32];
     __shared__ int s_cnt;
     const int r = row0 + blockIdx.x;
-    const int slot = pslot < 0 ? r : pslot;
+    const int slot = pslot < 0 ? r / R : pslot;
     const float* L = logits + (size_t)r * VOCAB;
     float mv = -INFINITY;
     int mi = 0x7fffffff;
@@ -552,6 +553,8 @@ __global__ void __launch_bounds__(256) k_add_norm(float* __restrict__ xres, cons
     }
 }
 
+constexpr int DROW = 260;  // per (row, layer, head) speculative row record: k[128] v[128] decay beta
+
 // -----------------------------------------------------------------------------
 // Gated DeltaNet: causal depthwise conv1d (k=4) + SiLU, conv state shift
 // -----------------------------------------------------------------------------
@@ -560,11 +563,11 @@ __global__ void __launch_bounds__(256) k_add_norm(float* __restrict__ xres, cons
 __global__ void __launch_bounds__(256) k_ssm_conv(const float* __restrict__ P, int ks, size_t pstride,
                                                   const float* __restrict__ conv_w, float* __restrict__ conv_state,
                                                   size_t cs_bstride, float* __restrict__ conv_out, int pslot,
-                                                  int nrows) {
+                                                  int nrows, int R, float* __restrict__ rawbuf, size_t raw_stride) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     const int slot = pslot < 0 ? blockIdx.y : pslot;
-    const int r0 = pslot < 0 ? blockIdx.y : 0;
-    const int nr = pslot < 0 ? 1 : nrows;
+    const int r0 = pslot < 0 ? blockIdx.y * R : 0;
+    const int nr = pslot < 0 ? R : nrows;
     float* st = conv_state + (size_t)slot * cs_bstride;
     float s0 = st[c], s1 = st[CONV_CH + c], s2 = st[2 * CONV_CH + c];
     const float4 w = reinterpret_cast<const float4*>(conv_w)[c];
@@ -575,7 +578,9 @@ __global__ void __launch_bounds__(256) k_ssm_conv(const float* __restrict__ P, i
         s0 = s1;
         s1 = s2;
         s2 = raw;
+        if (rawbuf) rawbuf[(size_t)r * raw_stride + c] = raw;  // speculative verify: state is committed later
     }
+    if (rawbuf) return;
     st[c] = s0;
     st[CONV_CH + c] = s1;
     st[2 * CONV_CH + c] = s2;
@@ -589,15 +594,16 @@ __global__ void __launch_bounds__(128) k_ssm_delta(const float* __restrict__ con
                                                    int ks, size_t pstride, const float* __restrict__ ssm_a,
                                                    const float* __restrict__ dt_bias, const float* __restrict__ norm_w,
                                                    __half* __restrict__ state, size_t st_bstride,
-                                                   __half* __restrict__ X, int pslot, int nrows) {
+                                                   __half* __restrict__ X, int pslot, int nrows, int R,
+                                                   float* __restrict__ rowbuf, size_t row_stride) {
     __shared__ float sq[128], sk[128], sv[128], sdelta[128];
     __shared__ float sred[8][129];
     __shared__ float red[4];
     __shared__ float s_decay, s_beta;
     const int h = blockIdx.x, tid = threadIdx.x;
     const int slot = pslot < 0 ? blockIdx.y : pslot;
-    const int r0 = pslot < 0 ? blockIdx.y : 0;
-    const int nr = pslot < 0 ? 1 : nrows;
+    const int r0 = pslot < 0 ? blockIdx.y * R : 0;
+    const int nr = pslot < 0 ? R : nrows;
     const int kh = h & 15;  // GGUF stores v heads tiled over k heads
     const int jg = tid & 15, ig = tid >> 4;
     const int j0 = jg * 8, i0 = ig * 16;
@@ -625,6 +631,12 @@ __global__ void __launch_bounds__(128) k_ssm_delta(const float* __restrict__ con
         }
         __syncthreads();
         const float decay = s_decay, beta = s_beta;
+        if (rowbuf) {  // speculative verify: keep this row's inputs; the state is committed by k_spec_commit
+            float* rb = rowbuf + (size_t)b * row_stride + (size_t)h * DROW;
+            rb[tid] = sk[tid];
+            rb[128 + tid] = sv[tid];
+            if (tid == 0) { rb[256] = decay; rb[257] = beta; }
+        }
 
         float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         #pragma unroll
@@ -679,6 +691,7 @@ __global__ void __launch_bounds__(128) k_ssm_delta(const float* __restrict__ con
         X[(size_t)b * HID + h * 128 + tid] = to_act(y);
         __syncthreads();
     }
+    if (rowbuf) return;
     #pragma unroll
     for (int ii = 0; ii < 16; ++ii) *reinterpret_cast<uint4*>(S + (size_t)(i0 + ii) * 128 + j0) = Sv[ii];
 }
@@ -694,12 +707,13 @@ __global__ void __launch_bounds__(256) k_attn_prep(const float* __restrict__ P, 
                                                    const int* __restrict__ pos_arr, const int* __restrict__ tbl,
                                                    int maxp, float* __restrict__ qbuf,
                                                    __nv_bfloat16* __restrict__ kc, __nv_bfloat16* __restrict__ vc,
-                                                   int pslot) {
+                                                   int pslot, int R) {
     __shared__ float red[8];
     __shared__ float sx[256];
     const int hd = blockIdx.x, b = blockIdx.y, d = threadIdx.x;
-    const int slot = pslot < 0 ? b : pslot;
+    const int slot = pslot < 0 ? b / R : pslot;
     const int pos = pos_arr[b];
+    if (pos < 0) return;  // padding row
     const size_t prow = (size_t)tbl[slot * maxp + pos / KV_PAGE] * KV_PAGE + pos % KV_PAGE;
     size_t col;
     if (hd < 16) col = hd * 512 + d;
@@ -734,13 +748,17 @@ __global__ void __launch_bounds__(256) k_attn_decode(const float* __restrict__ q
                                                      const __nv_bfloat16* __restrict__ vc,
                                                      const int* __restrict__ pos_arr, const int* __restrict__ tbl,
                                                      int maxp, const float* __restrict__ P, int ks, size_t pstride,
-                                                     __half* __restrict__ X, int pslot) {
+                                                     __half* __restrict__ X, int pslot, int R) {
     __shared__ float s_m[8][4], s_l[8][4];
     __shared__ float s_acc[8][4][256];
     const int kvh = blockIdx.x, b = blockIdx.y;
-    const int slot = pslot < 0 ? b : pslot;
+    const int slot = pslot < 0 ? b / R : pslot;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int L = pos_arr[b] + 1;
+    if (L <= 0) {  // padding row
+        for (int i = threadIdx.x; i < 1024; i += 256) X[(size_t)b * HID + kvh * 1024 + i] = __float2half(0.f);
+        return;
+    }
     float q[4][8];
     #pragma unroll
     for (int hh = 0; hh < 4; ++hh)
@@ -856,6 +874,194 @@ __global__ void __launch_bounds__(256) k_swiglu(const float* __restrict__ P, int
 }
 
 // -----------------------------------------------------------------------------
+// MTP (multi-token prediction) draft head + speculative decoding helpers
+// -----------------------------------------------------------------------------
+constexpr int RMAX = 5;  // max rows per slot in a verify pass (k <= 4 drafts)
+
+__device__ __forceinline__ void block_copy_row(__half* __restrict__ dst, const __half* __restrict__ src) {
+    for (int i = threadIdx.x; i < HID / 8; i += blockDim.x)
+        reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+}
+
+// X[r] = [ rms(embed(tok[r])) * norm_e | rms(hid[hrow[r]]) * norm_h ]  (fp16, 8192 wide)
+__global__ void __launch_bounds__(256) k_mtp_in(const __nv_bfloat16* __restrict__ emb, const int* __restrict__ tok,
+                                                const __half* __restrict__ hid, const int* __restrict__ hrow,
+                                                const float* __restrict__ norm_e, const float* __restrict__ norm_h,
+                                                __half* __restrict__ X) {
+    __shared__ float red[8];
+    const int r = blockIdx.x;
+    const int t = min(max(tok[r], 0), VOCAB - 1);
+    const __nv_bfloat16* e = emb + (size_t)t * HID;
+    const __half* hh = hid + (size_t)(hrow ? hrow[r] : r) * HID;
+    float ve[16], vh[16], se = 0.f, sh = 0.f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int c = threadIdx.x + i * 256;
+        ve[i] = __bfloat162float(e[c]);
+        vh[i] = __half2float(hh[c]);
+        se += ve[i] * ve[i];
+        sh += vh[i] * vh[i];
+    }
+    const float re = rsqrtf(block_sum<256>(se, red) / HID + EPS);
+    const float rh = rsqrtf(block_sum<256>(sh, red) / HID + EPS);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int c = threadIdx.x + i * 256;
+        X[(size_t)r * 2 * HID + c] = to_act(ve[i] * re * norm_e[c]);
+        X[(size_t)r * 2 * HID + HID + c] = to_act(vh[i] * rh * norm_h[c]);
+    }
+}
+
+// First draft pass rows: slot s, row i in [0,R) covers verified position cur_pos-1-(R-1-i), i.e. index
+// j = acc - (R-1) + i of the previous verify (rows j < 0 are padding).  Input = (token after it, its hidden).
+__global__ void k_spec_prep_mtp(int n, int R, const int* __restrict__ acc, const int* __restrict__ vout,
+                                const int* __restrict__ cur_tok, const int* __restrict__ cur_pos,
+                                int* __restrict__ mtok, int* __restrict__ mpos, int* __restrict__ hrow) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n * R) return;
+    const int s = r / R, i = r % R;
+    const int j = acc[s] - (R - 1) + i;
+    const int p = cur_pos[s] - 1 - (R - 1 - i);
+    const bool ok = j >= 0 && p >= 0;
+    mtok[r] = ok ? (i == R - 1 ? cur_tok[s] : vout[s * RMAX + j]) : 0;
+    mpos[r] = ok ? p : -1;
+    hrow[r] = s * RMAX + (ok ? j : 0);
+}
+
+// After the first draft pass: draft 1 and the MTP hidden of the last row of each slot.
+__global__ void __launch_bounds__(256) k_spec_gather(int R, const int* __restrict__ dout, const __half* __restrict__ X4,
+                                                     int* __restrict__ draft, __half* __restrict__ mh,
+                                                     int* __restrict__ ctok, int* __restrict__ cpos,
+                                                     const int* __restrict__ cur_pos) {
+    const int s = blockIdx.x, r = s * R + R - 1;
+    block_copy_row(mh + (size_t)s * HID, X4 + (size_t)r * HID);
+    if (threadIdx.x == 0) {
+        draft[s * RMAX] = dout[r];
+        ctok[s] = dout[r];
+        cpos[s] = cur_pos[s];
+    }
+}
+
+// After chain draft step j (1 row per slot).
+__global__ void __launch_bounds__(256) k_spec_chain(int j, const int* __restrict__ dout, const __half* __restrict__ X4,
+                                                    int* __restrict__ draft, __half* __restrict__ mh,
+                                                    int* __restrict__ ctok, int* __restrict__ cpos) {
+    const int s = blockIdx.x;
+    block_copy_row(mh + (size_t)s * HID, X4 + (size_t)s * HID);
+    if (threadIdx.x == 0) {
+        draft[s * RMAX + j] = dout[s];
+        ctok[s] = dout[s];
+        cpos[s] += 1;
+    }
+}
+
+// Verify rows: slot s row i = token at cur_pos + i (current token, then drafts).
+__global__ void k_spec_prep_verify(int n, int R, const int* __restrict__ cur_tok, const int* __restrict__ cur_pos,
+                                   const int* __restrict__ draft, int* __restrict__ vtok, int* __restrict__ vpos) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n * R) return;
+    const int s = r / R, i = r % R;
+    vtok[r] = i == 0 ? cur_tok[s] : draft[s * RMAX + i - 1];
+    vpos[r] = cur_pos[s] + i;
+}
+
+// After the verify pass: keep outputs/hidden per slot (stride RMAX) and count accepted drafts.
+// R = 1 with no drafts is used after ordinary decode steps (acc = 0).
+__global__ void __launch_bounds__(256) k_spec_post(int R, const int* __restrict__ dout, const __half* __restrict__ X4,
+                                                   const int* __restrict__ draft, int* __restrict__ vout,
+                                                   __half* __restrict__ vhid, int* __restrict__ acc) {
+    const int s = blockIdx.x;
+    for (int i = 0; i < R; ++i) block_copy_row(vhid + (size_t)(s * RMAX + i) * HID, X4 + (size_t)(s * R + i) * HID);
+    if (threadIdx.x == 0) {
+        int a = 0;
+        while (a < R - 1 && draft[s * RMAX + a] == dout[s * R + a]) ++a;
+        for (int i = 0; i < R; ++i) vout[s * RMAX + i] = dout[s * R + i];
+        acc[s] = a;
+    }
+}
+
+// Commit the recurrent state of slot s: replay verify rows 0..acc[s] (inputs saved by the verify pass) on the
+// pre-verify state, with exactly the arithmetic of k_ssm_delta.  Grid (32 heads, n slots, 24 layers), 128 threads.
+__global__ void __launch_bounds__(128) k_spec_commit_delta(int R, const int* __restrict__ acc,
+                                                           __half* __restrict__ state,
+                                                           const float* __restrict__ rowbuf) {
+    __shared__ float sk[128], sv[128], sdelta[128];
+    __shared__ float sred[8][129];
+    const int h = blockIdx.x, slot = blockIdx.y, l = blockIdx.z, tid = threadIdx.x;
+    const int jg = tid & 15, ig = tid >> 4;
+    const int j0 = jg * 8, i0 = ig * 16;
+    const int a = acc[slot];
+    __half* S = state + ((size_t)slot * NSSM + l) * 32 * 16384 + (size_t)h * 16384;
+    uint4 Sv[16];
+    #pragma unroll
+    for (int ii = 0; ii < 16; ++ii) Sv[ii] = *reinterpret_cast<const uint4*>(S + (size_t)(i0 + ii) * 128 + j0);
+    for (int i = 0; i <= a; ++i) {
+        const float* rb = rowbuf + (((size_t)(slot * R + i) * NSSM + l) * 32 + h) * DROW;
+        sk[tid] = rb[tid];
+        sv[tid] = rb[128 + tid];
+        const float decay = rb[256], beta = rb[257];
+        __syncthreads();
+        float acc_[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int ii = 0; ii < 16; ++ii) {
+            const float ki = sk[i0 + ii];
+            const uint32_t* u = reinterpret_cast<const uint32_t*>(&Sv[ii]);
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 f = h2f2(u[e]);
+                acc_[2 * e] += f.x * ki;
+                acc_[2 * e + 1] += f.y * ki;
+            }
+        }
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) sred[ig][j0 + e] = acc_[e];
+        __syncthreads();
+        {
+            float t = 0.f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) t += sred[k][tid];
+            sdelta[tid] = (sv[tid] - decay * t) * beta;
+        }
+        __syncthreads();
+        float dl[8];
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) dl[e] = sdelta[j0 + e];
+        #pragma unroll
+        for (int ii = 0; ii < 16; ++ii) {
+            const float ki = sk[i0 + ii];
+            uint32_t* u = reinterpret_cast<uint32_t*>(&Sv[ii]);
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                float2 f = h2f2(u[e]);
+                f.x = fmaf(decay, f.x, ki * dl[2 * e]);
+                f.y = fmaf(decay, f.y, ki * dl[2 * e + 1]);
+                __half2 hh = __float22half2_rn(f);
+                u[e] = *reinterpret_cast<uint32_t*>(&hh);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int ii = 0; ii < 16; ++ii) *reinterpret_cast<uint4*>(S + (size_t)(i0 + ii) * 128 + j0) = Sv[ii];
+}
+
+// Conv state after verify row acc[s]: shift in the saved raw inputs of rows 0..acc[s].  Grid (32, n, 24).
+__global__ void __launch_bounds__(256) k_spec_commit_conv(int R, const int* __restrict__ acc, float* __restrict__ conv,
+                                                          const float* __restrict__ rawbuf) {
+    const int c = blockIdx.x * 256 + threadIdx.x, slot = blockIdx.y, l = blockIdx.z;
+    float* st = conv + ((size_t)slot * NSSM + l) * 3 * CONV_CH;
+    float s0 = st[c], s1 = st[CONV_CH + c], s2 = st[2 * CONV_CH + c];
+    for (int i = 0; i <= acc[slot]; ++i) {
+        s0 = s1;
+        s1 = s2;
+        s2 = rawbuf[((size_t)(slot * R + i) * NSSM + l) * CONV_CH + c];
+    }
+    st[c] = s0;
+    st[CONV_CH + c] = s1;
+    st[2 * CONV_CH + c] = s2;
+}
+
+// -----------------------------------------------------------------------------
 // Host side
 // -----------------------------------------------------------------------------
 struct LayerW {
@@ -910,6 +1116,26 @@ struct Engine {
     int *d_ptok = nullptr, *d_ppos = nullptr, *h_pbuf = nullptr;  // prefill chunk
     float* d_dbg = nullptr;
     size_t vram = 0;
+
+    // ---- MTP speculative decoding ----
+    bool has_mtp = false;
+    char* d_mtpw = nullptr;
+    Mat m_fc, m_in, m_out, m_gu, m_down, m_lm;  // m_lm: draft LM head over a reduced vocabulary
+    const int* m_lm_map = nullptr;
+    const float *m_norm_e, *m_norm_h, *m_norm_in, *m_norm_post, *m_q_norm, *m_k_norm, *m_norm_out;
+    int natt_kv = NATT;            // KV layers allocated (NATT + 1 with MTP)
+    float* d_drow = nullptr;       // [rows][24][32][DROW]   delta-rule inputs of verify rows
+    float* d_craw = nullptr;       // [rows][24][8192]       conv inputs of verify rows
+    int *d_acc, *d_vout, *d_draft, *d_ctok, *d_cpos, *d_mtok, *d_mpos, *d_hrow, *d_vtok, *d_vpos;
+    __half *d_vhid, *d_mh, *d_phid;
+    int *h_acc = nullptr, *h_vout = nullptr;
+    std::vector<int> kmax;                                    // per bucket
+    std::vector<std::vector<cudaGraphExec_t>> sgraph[2];      // [sample][bucket][k] (k = 0 unused)
+    std::vector<float> t_step;                                // per bucket, ms
+    std::vector<std::vector<float>> t_spec;                   // [bucket][k], ms
+    float alpha[RMAX] = {0.9f, 0.85f, 0.8f, 0.75f, 0.7f};      // P(draft j accepted | j-1 accepted), EMA
+    int last_k = 0;
+    long long spec_rounds = 0, spec_tokens = 0;
 };
 
 constexpr int PRE_MT = 4;            // prefill chunk = 64 tokens
@@ -985,8 +1211,8 @@ void autotune(Engine& E, const std::vector<std::vector<Mat>>& groups, int mt) {
     CK(cudaEventCreate(&b));
     for (const auto& mats : groups) {
         const int N = mats[0].N, K = mats[0].K, nsb = K / 256;
-        const bool lm = (N == VOCAB);
-        const __half* X = (K == FFN) ? E.X12 : E.X4;
+        const bool lm = (N == VOCAB) || (E.has_mtp && N == E.m_lm.N && K == HID && N != HID);
+        const __half* X = (K == HID) ? E.X4 : E.X12;
         const long long key = shape_key(N, K, mt);
         float best_ms = 1e30f;
         int best_c = 1, best_z = 1;
@@ -1025,10 +1251,10 @@ void autotune(Engine& E, const std::vector<std::vector<Mat>>& groups, int mt) {
 // Writes greedy next token of every row to E.d_out.
 // sample_rows: 0 -> fused greedy argmax for all rows; >0 -> write logits, sample the last sample_rows rows.
 void enqueue_pass(Engine& E, const int* d_tok, const int* d_pos, int nrows, int mt, int pslot, float* dbg,
-                  int sample_rows = 0) {
+                  int sample_rows = 0, int R = 1, bool snap = false) {
     const int Mp = mt * 16;
     cudaStream_t s = E.stream;
-    const int gy = pslot < 0 ? nrows : 1;  // grid.y for the sequential SSM kernels
+    const int gy = pslot < 0 ? nrows / R : 1;  // grid.y for the sequential SSM kernels (one block row per slot)
     k_embed_norm<<<nrows, 256, 0, s>>>(E.d_embed, d_tok, E.norm_attn, E.xres, E.X4);
     CK(cudaGetLastError());
     int ssm_i = 0, att_i = 0;
@@ -1039,19 +1265,23 @@ void enqueue_pass(Engine& E, const int* d_tok, const int* d_pos, int nrows, int 
             const size_t ps = (size_t)Mp * SSM_IN;
             k_ssm_conv<<<dim3(CONV_CH / 256, gy), 256, 0, s>>>(E.P, ks, ps, w.conv_w,
                                                                E.conv_state + (size_t)ssm_i * 3 * CONV_CH,
-                                                               (size_t)NSSM * 3 * CONV_CH, E.conv_out, pslot, nrows);
+                                                               (size_t)NSSM * 3 * CONV_CH, E.conv_out, pslot, nrows, R,
+                                                               snap ? E.d_craw + (size_t)ssm_i * CONV_CH : nullptr,
+                                                               (size_t)NSSM * CONV_CH);
             k_ssm_delta<<<dim3(32, gy), 128, 0, s>>>(E.conv_out, E.P, ks, ps, w.ssm_a, w.dt_bias, w.ssm_norm,
                                                      E.ssm_state + (size_t)ssm_i * 32 * 16384,
-                                                     (size_t)NSSM * 32 * 16384, E.X4, pslot, nrows);
+                                                     (size_t)NSSM * 32 * 16384, E.X4, pslot, nrows, R,
+                                                     snap ? E.d_drow + (size_t)ssm_i * 32 * DROW : nullptr,
+                                                     (size_t)NSSM * 32 * DROW);
             ++ssm_i;
         } else {
             const size_t ps = (size_t)Mp * ATT_IN;
             const size_t kvoff = (size_t)att_i * E.kv_pages * KV_PAGE * 1024;
             k_attn_prep<<<dim3(24, nrows), 256, 0, s>>>(E.P, ks, ps, w.q_norm, w.k_norm, d_pos, E.d_tbl, E.maxp,
-                                                        E.qbuf, E.kcache + kvoff, E.vcache + kvoff, pslot);
+                                                        E.qbuf, E.kcache + kvoff, E.vcache + kvoff, pslot, R);
             k_attn_decode<<<dim3(4, nrows), 256, 0, s>>>(E.qbuf, E.kcache + kvoff, E.vcache + kvoff, d_pos, E.d_tbl,
                                                          E.maxp,
-                                                         E.P, ks, ps, E.X4, pslot);
+                                                         E.P, ks, ps, E.X4, pslot, R);
             ++att_i;
         }
         CK(cudaGetLastError());
@@ -1073,14 +1303,67 @@ void enqueue_pass(Engine& E, const int* d_tok, const int* d_pos, int nrows, int 
     } else {
         launch_gemm(E, E.X4, E.lm_head, mt, false, E.logits);
         k_sample<<<sample_rows, 1024, 0, s>>>(E.logits, nrows - sample_rows, E.d_temp, E.d_topk, E.d_topp, E.d_seed,
-                                               d_pos, pslot, E.scratch, E.d_out);
+                                               d_pos, pslot, R, E.scratch, E.d_out);
     }
+    CK(cudaGetLastError());
+}
+
+// MTP draft layer over nrows rows: input (embedding of tok[r], hidden hid[hrow[r]]) at position pos[r]
+// (pos < 0: padding row).  Leaves the normed MTP hidden in X4 and, if lm, the greedy draft token in d_out.
+void enqueue_mtp(Engine& E, const int* tok, const __half* hid, const int* hrow, const int* pos, int nrows, int mt,
+                 int pslot, int R, bool lm) {
+    const int Mp = mt * 16;
+    cudaStream_t s = E.stream;
+    k_mtp_in<<<nrows, 256, 0, s>>>(E.d_embed, tok, hid, hrow, E.m_norm_e, E.m_norm_h, E.X12);
+    int ks = launch_gemm(E, E.X12, E.m_fc, mt);
+    CK(cudaMemsetAsync(E.xres, 0, (size_t)nrows * HID * sizeof(float), s));
+    k_add_norm<<<nrows, 256, 0, s>>>(E.xres, E.P, ks, (size_t)Mp * HID, E.m_norm_in, E.X4);
+    ks = launch_gemm(E, E.X4, E.m_in, mt);
+    const size_t ps = (size_t)Mp * ATT_IN;
+    const size_t kvoff = (size_t)NATT * E.kv_pages * KV_PAGE * 1024;
+    k_attn_prep<<<dim3(24, nrows), 256, 0, s>>>(E.P, ks, ps, E.m_q_norm, E.m_k_norm, pos, E.d_tbl, E.maxp, E.qbuf,
+                                                E.kcache + kvoff, E.vcache + kvoff, pslot, R);
+    k_attn_decode<<<dim3(4, nrows), 256, 0, s>>>(E.qbuf, E.kcache + kvoff, E.vcache + kvoff, pos, E.d_tbl, E.maxp,
+                                                 E.P, ks, ps, E.X4, pslot, R);
+    ks = launch_gemm(E, E.X4, E.m_out, mt);
+    k_add_norm<<<nrows, 256, 0, s>>>(E.xres, E.P, ks, (size_t)Mp * HID, E.m_norm_post, E.X4);
+    ks = launch_gemm(E, E.X4, E.m_gu, mt);
+    k_swiglu<<<dim3(FFN / 256, nrows), 256, 0, s>>>(E.P, ks, (size_t)Mp * 2 * FFN, E.X12);
+    ks = launch_gemm(E, E.X12, E.m_down, mt);
+    k_add_norm<<<nrows, 256, 0, s>>>(E.xres, E.P, ks, (size_t)Mp * HID, E.m_norm_out, E.X4);
+    if (lm) {
+        launch_gemm(E, E.X4, E.m_lm, mt, true);
+        k_argmax<<<nrows, 1024, 0, s>>>(E.cand, E.m_lm.N / 32, E.d_out, E.m_lm_map);
+    }
+    CK(cudaGetLastError());
+}
+
+// One speculative round for slots [0, n): k drafts from the MTP head, then one verify pass of n*(k+1) rows.
+// Device inputs: d_tok/d_pos = current token / position per slot; d_acc/d_vout/d_vhid from the previous round.
+void enqueue_spec(Engine& E, int n, int k, bool sample) {
+    cudaStream_t s = E.stream;
+    const int R = k + 1, rows = n * R, mt = (rows + 15) / 16, mt1 = (n + 15) / 16;
+    k_spec_prep_mtp<<<(rows + 63) / 64, 64, 0, s>>>(n, R, E.d_acc, E.d_vout, E.d_tok, E.d_pos, E.d_mtok, E.d_mpos,
+                                                     E.d_hrow);
+    enqueue_mtp(E, E.d_mtok, E.d_vhid, E.d_hrow, E.d_mpos, rows, mt, -1, R, true);
+    k_spec_gather<<<n, 256, 0, s>>>(R, E.d_out, E.X4, E.d_draft, E.d_mh, E.d_ctok, E.d_cpos, E.d_pos);
+    for (int j = 1; j < k; ++j) {
+        enqueue_mtp(E, E.d_ctok, E.d_mh, nullptr, E.d_cpos, n, mt1, -1, 1, true);
+        k_spec_chain<<<n, 256, 0, s>>>(j, E.d_out, E.X4, E.d_draft, E.d_mh, E.d_ctok, E.d_cpos);
+    }
+    k_spec_prep_verify<<<(rows + 63) / 64, 64, 0, s>>>(n, R, E.d_tok, E.d_pos, E.d_draft, E.d_vtok, E.d_vpos);
+    enqueue_pass(E, E.d_vtok, E.d_vpos, rows, mt, -1, nullptr, sample ? rows : 0, R, true);
+    k_spec_post<<<n, 256, 0, s>>>(R, E.d_out, E.X4, E.d_draft, E.d_vout, E.d_vhid, E.d_acc);
+    k_spec_commit_delta<<<dim3(32, n, NSSM), 128, 0, s>>>(R, E.d_acc, E.ssm_state, E.d_drow);
+    k_spec_commit_conv<<<dim3(CONV_CH / 256, n, NSSM), 256, 0, s>>>(R, E.d_acc, E.conv_state, E.d_craw);
     CK(cudaGetLastError());
 }
 
 void enqueue_step(Engine& E, float* dbg, bool sample = false, int n = 0) {
     if (n <= 0) n = E.B;
     enqueue_pass(E, E.d_tok, E.d_pos, n, (n + 15) / 16, -1, dbg, sample ? n : 0);
+    if (E.has_mtp)  // keep the draft head's inputs current, so a speculative round can follow any step
+        k_spec_post<<<n, 256, 0, E.stream>>>(1, E.d_out, E.X4, E.d_draft, E.d_vout, E.d_vhid, E.d_acc);
 }
 
 void init_slots() {
@@ -1100,6 +1383,97 @@ T* dmalloc(Engine& E, size_t n, bool zero = true) {
     if (zero) CK(cudaMemset(p, 0, n * sizeof(T)));
     E.vram += n * sizeof(T);
     return p;
+}
+
+static float time_graph(Engine* E, cudaGraphExec_t g, int iters = 6) {
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    CK(cudaGraphLaunch(g, E->stream));
+    CK(cudaGraphLaunch(g, E->stream));
+    CK(cudaEventRecord(a, E->stream));
+    for (int i = 0; i < iters; ++i) CK(cudaGraphLaunch(g, E->stream));
+    CK(cudaEventRecord(b, E->stream));
+    CK(cudaEventSynchronize(b));
+    float ms;
+    CK(cudaEventElapsedTime(&ms, a, b));
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    return ms / iters;
+}
+
+void reset_all_slots(Engine* E);
+
+void destroy_graphs(Engine* E) {
+    CK(cudaStreamSynchronize(E->stream));
+    for (auto g : E->bgraph) cudaGraphExecDestroy(g);
+    for (auto g : E->bgraph_sample) cudaGraphExecDestroy(g);
+    E->bgraph.clear();
+    E->bgraph_sample.clear();
+    for (int smp = 0; smp < 2; ++smp)
+        for (auto& v : E->sgraph[smp])
+            for (auto& g : v)
+                if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+}
+bool ensure_pages_ext(Engine* E, int slot, int last_pos);
+void upload_tbl_ext(Engine* E);
+
+// Capture speculative-round graphs for every (bucket, k) that fits, and time them against plain steps.
+void build_spec(Engine* E, bool calibrate) {
+    const int nb = (int)E->buckets.size();
+    E->kmax.assign(nb, 0);
+    E->t_step.assign(nb, 0.f);
+    E->t_spec.assign(nb, std::vector<float>(RMAX, 0.f));
+    for (int smp = 0; smp < 2; ++smp) E->sgraph[smp].assign(nb, std::vector<cudaGraphExec_t>(RMAX, nullptr));
+    for (int bi = 0; bi < nb; ++bi) {
+        const int n = E->buckets[bi];
+        E->kmax[bi] = std::max(0, std::min(3, PRE_ROWS / n - 1));  // k = 4 is never the best choice in practice
+        for (int k = 1; k <= E->kmax[bi]; ++k)
+            for (int smp = 0; smp < 2; ++smp) {
+                cudaGraph_t g;
+                CK(cudaStreamBeginCapture(E->stream, cudaStreamCaptureModeGlobal));
+                enqueue_spec(*E, n, k, smp == 1);
+                CK(cudaStreamEndCapture(E->stream, &g));
+                CK(cudaGraphInstantiate(&E->sgraph[smp][bi][k], g, 0));
+                CK(cudaGraphDestroy(g));
+            }
+    }
+    if (!calibrate) return;
+    // calibration at a moderate context position
+    const int per_slot = (int)(E->free_pages.size() / E->B) * KV_PAGE;
+    const int cp = std::max(0, std::min({256, E->ctx - RMAX - 1, per_slot - RMAX - 1}));
+    for (int b = 0; b < E->B; ++b) {
+        if (!ensure_pages_ext(E, b, cp + RMAX)) { fprintf(stderr, "MTP calibration: KV pool too small\n"); break; }
+        E->h_tok[b] = 0;
+        E->h_pos[b] = cp;
+    }
+    upload_tbl_ext(E);
+    CK(cudaMemcpyAsync(E->d_tok, E->h_tok, E->B * sizeof(int), cudaMemcpyHostToDevice, E->stream));
+    CK(cudaMemcpyAsync(E->d_pos, E->h_pos, E->B * sizeof(int), cudaMemcpyHostToDevice, E->stream));
+    for (int bi = 0; bi < nb; ++bi) {
+        E->t_step[bi] = time_graph(E, E->bgraph[bi]);
+        for (int k = 1; k <= E->kmax[bi]; ++k) E->t_spec[bi][k] = time_graph(E, E->sgraph[0][bi][k]);
+        if (getenv("Q35_VERBOSE")) {
+            fprintf(stderr, "spec n=%2d: step %.2f ms", E->buckets[bi], E->t_step[bi]);
+            for (int k = 1; k <= E->kmax[bi]; ++k) fprintf(stderr, " | k=%d %.2f ms", k, E->t_spec[bi][k]);
+            fprintf(stderr, "\n");
+        }
+    }
+    reset_all_slots(E);
+}
+
+// Best number of drafts for bucket bi given the running acceptance estimates.
+int choose_k(Engine* E, int bi) {
+    int best = 0;
+    double best_rate = 1.0 / E->t_step[bi];
+    double e = 1.0, pr = 1.0;
+    for (int k = 1; k <= E->kmax[bi]; ++k) {
+        pr *= E->alpha[k - 1];
+        e += pr;
+        const double rate = e / E->t_spec[bi][k];
+        if (rate > best_rate) { best_rate = rate; best = k; }
+    }
+    return best;
 }
 
 }  // namespace
@@ -1205,6 +1579,71 @@ void* q35_create(const char* dir, int B, int ctx, int kv_tokens) {
     E->norm_post = (const float*)ptr("norm_post");
     E->norm_out = (const float*)ptr("norm_out");
 
+    // ---- optional MTP draft head (data/v2/mtp.bin from tools/v2/convert_mtp.py) ----
+    {
+        const char* env = getenv("Q35_MTP");
+        FILE* f = (env && atoi(env) == 0) ? nullptr : fopen((d + "/mtp_index.txt").c_str(), "r");
+        if (f && !host_w) {
+            std::unordered_map<std::string, std::pair<size_t, size_t>> mi;
+            size_t total = 0;
+            char name[256];
+            size_t off, nb;
+            while (fscanf(f, "%255s %zu %zu", name, &off, &nb) == 3) {
+                mi[name] = {off, nb};
+                total = std::max(total, off + nb);
+            }
+            fclose(f);
+            std::vector<char> hb(total);
+            FILE* fb = fopen((d + "/mtp.bin").c_str(), "rb");
+            if (fb && fread(hb.data(), 1, total, fb) == total) {
+                CK(cudaMalloc(&E->d_mtpw, total));
+                CK(cudaMemcpy(E->d_mtpw, hb.data(), total, cudaMemcpyHostToDevice));
+                E->vram += total;
+                auto mp = [&](const std::string& n) -> const void* {
+                    auto it = mi.find(n);
+                    if (it == mi.end()) { fprintf(stderr, "missing MTP tensor %s\n", n.c_str()); exit(1); }
+                    return E->d_mtpw + it->second.first;
+                };
+                auto mm = [&](const std::string& n, int N, int K) {
+                    Mat m;
+                    m.qw = (const uint4*)mp(n + ".qw");
+                    m.sm = (const uint4*)mp(n + ".sm");
+                    m.dd = (const uint4*)mp(n + ".dd");
+                    m.N = N;
+                    m.K = K;
+                    int segs[9];
+                    memcpy(segs, hb.data() + mi.at(n + ".segs").first, std::min<size_t>(mi.at(n + ".segs").second, sizeof(segs)));
+                    m.nseg = segs[0];
+                    for (int i = 0; i < m.nseg; ++i) {
+                        m.fmt[i] = segs[1 + 2 * i];
+                        m.seg_end[i] = segs[2 + 2 * i];
+                        if (m.fmt[i] != 4) m.hp[i] = mp(n + ".hp" + std::to_string(i));
+                    }
+                    return m;
+                };
+                E->m_fc = mm("M.fc", HID, 2 * HID);
+                E->m_in = mm("M.in", ATT_IN, HID);
+                E->m_out = mm("M.out", HID, HID);
+                E->m_gu = mm("M.gate_up", 2 * FFN, HID);
+                E->m_down = mm("M.down", HID, FFN);
+                E->m_lm = mm("M.lm", (int)(mi.at("M.lm_map").second / 4), HID);
+                E->m_lm_map = (const int*)mp("M.lm_map");
+                E->m_norm_e = (const float*)mp("M.norm_e");
+                E->m_norm_h = (const float*)mp("M.norm_h");
+                E->m_norm_in = (const float*)mp("M.norm_in");
+                E->m_norm_post = (const float*)mp("M.norm_post");
+                E->m_q_norm = (const float*)mp("M.q_norm");
+                E->m_k_norm = (const float*)mp("M.k_norm");
+                E->m_norm_out = (const float*)mp("M.norm_out");
+                E->has_mtp = true;
+                E->natt_kv = NATT + 1;
+            }
+            if (fb) fclose(fb);
+        } else if (f) {
+            fclose(f);
+        }
+    }
+
     // ---- embedding table: pinned, mapped host memory (zero-copy row reads) ----
     {
         const size_t nb = (size_t)VOCAB * HID * 2;
@@ -1255,28 +1694,39 @@ void* q35_create(const char* dir, int B, int ctx, int kv_tokens) {
     for (int i = 0; i < B * E->maxp; ++i) E->h_tbl[i] = -1;
     E->d_ptok = dmalloc<int>(*E, PRE_ROWS);
     E->d_ppos = dmalloc<int>(*E, PRE_ROWS);
-    CK(cudaMallocHost(&E->h_pbuf, 3 * PRE_ROWS * sizeof(int)));
-    {   // paged KV pool: requested size, or as much as fits (leaving headroom), capped at B * ctx tokens
-        const size_t per_page = (size_t)NATT * KV_PAGE * 1024 * 2 * sizeof(__nv_bfloat16);
-        size_t pages;
-        if (kv_tokens > 0) {
-            pages = (kv_tokens + KV_PAGE - 1) / KV_PAGE;
-        } else {
-            size_t fr, tot;
-            CK(cudaMemGetInfo(&fr, &tot));
-            const size_t reserve = 320ull << 20;
-            pages = fr > reserve ? (fr - reserve) / per_page : 0;
-        }
-        pages = std::min(pages, (size_t)B * E->maxp);
-        if (pages < (size_t)B) { fprintf(stderr, "not enough VRAM for the KV cache\n"); return nullptr; }
-        E->kv_pages = (int)pages;
-        E->kcache = dmalloc<__nv_bfloat16>(*E, (size_t)NATT * pages * KV_PAGE * 1024, false);
-        E->vcache = dmalloc<__nv_bfloat16>(*E, (size_t)NATT * pages * KV_PAGE * 1024, false);
-        for (int i = (int)pages - 1; i >= 0; --i) E->free_pages.push_back(i);
-        if (getenv("Q35_VERBOSE"))
-            fprintf(stderr, "KV pool: %d pages = %d tokens (%.2f GiB)\n", E->kv_pages, E->kv_pages * KV_PAGE,
-                    pages * per_page / 1073741824.0);
+    CK(cudaMallocHost(&E->h_pbuf, 5 * PRE_ROWS * sizeof(int)));
+    if (E->has_mtp) {
+        // per-row recurrence inputs of a verify pass (replayed up to the accepted row on commit)
+        E->d_drow = dmalloc<float>(*E, (size_t)Mp * NSSM * 32 * DROW, false);
+        E->d_craw = dmalloc<float>(*E, (size_t)Mp * NSSM * CONV_CH, false);
+        E->d_acc = dmalloc<int>(*E, B);
+        E->d_vout = dmalloc<int>(*E, (size_t)B * RMAX);
+        E->d_draft = dmalloc<int>(*E, (size_t)B * RMAX);
+        E->d_ctok = dmalloc<int>(*E, B);
+        E->d_cpos = dmalloc<int>(*E, B);
+        E->d_mtok = dmalloc<int>(*E, Mp);
+        E->d_mpos = dmalloc<int>(*E, Mp);
+        E->d_hrow = dmalloc<int>(*E, Mp);
+        E->d_vtok = dmalloc<int>(*E, Mp);
+        E->d_vpos = dmalloc<int>(*E, Mp);
+        E->d_vhid = dmalloc<__half>(*E, (size_t)B * RMAX * HID);
+        E->d_mh = dmalloc<__half>(*E, (size_t)B * HID);
+        E->d_phid = dmalloc<__half>(*E, (size_t)PRE_ROWS * HID);
+        CK(cudaMallocHost(&E->h_acc, B * sizeof(int)));
+        CK(cudaMallocHost(&E->h_vout, (size_t)B * RMAX * sizeof(int)));
     }
+    const size_t per_page = (size_t)E->natt_kv * KV_PAGE * 1024 * 2 * sizeof(__nv_bfloat16);
+    auto alloc_pool = [&](size_t pages) {
+        E->kv_pages = (int)pages;
+        E->kcache = dmalloc<__nv_bfloat16>(*E, (size_t)E->natt_kv * pages * KV_PAGE * 1024, false);
+        E->vcache = dmalloc<__nv_bfloat16>(*E, (size_t)E->natt_kv * pages * KV_PAGE * 1024, false);
+        E->free_pages.clear();
+        for (int i = (int)pages - 1; i >= 0; --i) E->free_pages.push_back(i);
+    };
+    // automatic size: first build the graphs against a minimal pool to measure their memory, then give the
+    // KV pool everything that is left except a small margin, and rebuild the graphs.
+    const bool auto_pool = kv_tokens <= 0;
+    alloc_pool(auto_pool ? (size_t)B : std::min((size_t)(kv_tokens + KV_PAGE - 1) / KV_PAGE, (size_t)B * E->maxp));
     CK(cudaMallocHost(&E->h_tok, B * sizeof(int)));
     CK(cudaMallocHost(&E->h_pos, B * sizeof(int)));
     CK(cudaMallocHost(&E->h_out, B * sizeof(int)));
@@ -1292,6 +1742,7 @@ void* q35_create(const char* dir, int B, int ctx, int kv_tokens) {
             groups[4].push_back(E->L[l].down);
         }
         groups.push_back({E->lm_head});
+        if (E->has_mtp) { groups.push_back({E->m_fc}); groups.push_back({E->m_lm}); }
         for (int mt = 1; mt <= PRE_MT; ++mt) autotune(*E, groups, mt);
         if (E->MT > PRE_MT) autotune(*E, groups, E->MT);
     }
@@ -1299,6 +1750,11 @@ void* q35_create(const char* dir, int B, int ctx, int kv_tokens) {
     for (int n : {1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64})
         if (n < B) E->buckets.push_back(n);
     E->buckets.push_back(B);
+    for (int pass = auto_pool ? 0 : 1; pass < 2; ++pass) {
+    size_t fr0 = 0, tot0;
+    CK(cudaMemGetInfo(&fr0, &tot0));
+    E->bgraph.clear();
+    E->bgraph_sample.clear();
     for (int n : E->buckets) {
         for (int smp = 0; smp < 2; ++smp) {
             cudaGraph_t g;
@@ -1313,6 +1769,39 @@ void* q35_create(const char* dir, int B, int ctx, int kv_tokens) {
     }
     E->graph = E->bgraph.back();
     E->graph_sample = E->bgraph_sample.back();
+    if (E->has_mtp) build_spec(E, pass == 1);
+    if (pass == 0) {  // measure graph memory, then resize the pool and rebuild
+        size_t fr1, fr, tot;
+        CK(cudaMemGetInfo(&fr1, &tot));
+        const size_t graphs = fr0 > fr1 ? fr0 - fr1 : 0;
+        const size_t dummy = 2 * (size_t)E->natt_kv * E->kv_pages * KV_PAGE * 1024 * sizeof(__nv_bfloat16);
+        destroy_graphs(E);
+        CK(cudaFree(E->kcache));
+        CK(cudaFree(E->vcache));
+        E->vram -= dummy;
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemGetInfo(&fr, &tot));
+        // graph memory the driver kept cached after destroy is reused by the rebuild: only count what came back
+        const size_t back = fr > fr1 + dummy ? fr - fr1 - dummy : 0;
+        size_t margin = 64ull << 20;
+        if (getenv("Q35_KV_RESERVE_MB")) margin = (size_t)atoi(getenv("Q35_KV_RESERVE_MB")) << 20;
+        const size_t need = std::min(graphs, back) + margin;
+        size_t pages = fr > need ? (fr - need) / per_page : 0;
+        pages = std::min(pages, (size_t)B * E->maxp);
+        if (pages < (size_t)B) { fprintf(stderr, "not enough VRAM for the KV cache\n"); return nullptr; }
+        alloc_pool(pages);
+        E->tbl_dirty = true;
+        if (getenv("Q35_VERBOSE"))
+            fprintf(stderr, "graphs use %.0f MiB; KV pool: %d pages = %d tokens (%.2f GiB)\n", graphs / 1048576.0,
+                    E->kv_pages, E->kv_pages * KV_PAGE, pages * per_page / 1073741824.0);
+    }
+    }
+    if (getenv("Q35_VERBOSE")) {
+        size_t fr, tot;
+        CK(cudaMemGetInfo(&fr, &tot));
+        fprintf(stderr, "VRAM after setup: engine %.2f GiB, device free %.0f MiB\n", E->vram / 1073741824.0,
+                fr / 1048576.0);
+    }
     return E;
 }
 
@@ -1320,8 +1809,7 @@ void q35_destroy(void* h) {
     Engine* E = (Engine*)h;
     if (!E) return;
     cudaStreamSynchronize(E->stream);
-    for (auto g : E->bgraph) cudaGraphExecDestroy(g);
-    for (auto g : E->bgraph_sample) cudaGraphExecDestroy(g);
+    destroy_graphs(E);
     cudaFree(E->logits); cudaFree(E->scratch);
     cudaFree(E->d_temp); cudaFree(E->d_topp); cudaFree(E->d_topk); cudaFree(E->d_seed);
     cudaFreeHost(E->h_temp); cudaFreeHost(E->h_topp); cudaFreeHost(E->h_topk); cudaFreeHost(E->h_seed);
@@ -1369,6 +1857,20 @@ static void upload_tbl(Engine* E) {
     E->tbl_dirty = false;
 }
 
+}  // extern "C"
+namespace {
+bool ensure_pages_ext(Engine* E, int slot, int last_pos) { return ensure_pages(E, slot, last_pos); }
+void upload_tbl_ext(Engine* E) { upload_tbl(E); }
+void reset_all_slots(Engine* E) {
+    for (int b = 0; b < E->B; ++b) free_slot_pages(E, b);
+    CK(cudaMemsetAsync(E->ssm_state, 0, (size_t)E->B * NSSM * 32 * 16384 * 2, E->stream));
+    CK(cudaMemsetAsync(E->conv_state, 0, (size_t)E->B * NSSM * 3 * CONV_CH * 4, E->stream));
+    if (E->has_mtp) CK(cudaMemsetAsync(E->d_acc, 0, E->B * sizeof(int), E->stream));
+    CK(cudaStreamSynchronize(E->stream));
+}
+}  // namespace
+extern "C" {
+
 int q35_kv_free_tokens(void* h) { return (int)((Engine*)h)->free_pages.size() * KV_PAGE; }
 int q35_kv_total_tokens(void* h) { return ((Engine*)h)->kv_pages * KV_PAGE; }
 
@@ -1377,6 +1879,7 @@ void q35_reset_slot(void* h, int slot) {
     free_slot_pages(E, slot);
     CK(cudaMemsetAsync(E->ssm_state + (size_t)slot * NSSM * 32 * 16384, 0, (size_t)NSSM * 32 * 16384 * 2, E->stream));
     CK(cudaMemsetAsync(E->conv_state + (size_t)slot * NSSM * 3 * CONV_CH, 0, (size_t)NSSM * 3 * CONV_CH * 4, E->stream));
+    if (E->has_mtp) CK(cudaMemsetAsync(E->d_acc + slot, 0, sizeof(int), E->stream));
     CK(cudaStreamSynchronize(E->stream));
 }
 
@@ -1439,6 +1942,60 @@ int q35_step_n(void* h, int n, const int* tok, const int* pos, int* out) {
 
 int q35_step(void* h, const int* tok, const int* pos, int* out) { return q35_step_n(h, ((Engine*)h)->B, tok, pos, out); }
 
+// Speculative decode round for slots [0, n) (n rounded up to a bucket).  k < 0: choose k automatically.
+// Emits out_cnt[b] (1..k+1) tokens per slot into out_tok[b * Q35_RMAX ...]; the last one is the next input token
+// at position pos[b] + out_cnt[b].  Returns 0, or -(slot + 1) if a slot is out of KV pages / context.
+int q35_spec_step(void* h, int n, const int* tok, const int* pos, int kreq, int* out_tok, int* out_cnt) {
+    Engine* E = (Engine*)h;
+    size_t bi = 0;
+    while (bi + 1 < E->buckets.size() && E->buckets[bi] < n) ++bi;
+    const int nb = E->buckets[bi];
+    int k = 0;
+    if (E->has_mtp) k = kreq >= 0 ? std::min(kreq, E->kmax[bi]) : choose_k(E, (int)bi);
+    if (k > 0)
+        for (int b = 0; b < nb; ++b)
+            if (pos[b] + k >= E->ctx || !ensure_pages(E, b, pos[b] + k)) { k = 0; break; }
+    E->last_k = k;
+    if (k == 0) {
+        const int rc = q35_step_n(h, n, tok, pos, E->h_out);
+        if (rc) return rc;
+        for (int b = 0; b < nb; ++b) { out_tok[b * RMAX] = E->h_out[b]; out_cnt[b] = 1; }
+        return 0;
+    }
+    const int rc = upload(E, tok, pos, nb);
+    if (rc) return rc;
+    const bool sample = upload_sampling(E, nb);
+    CK(cudaGraphLaunch(E->sgraph[sample ? 1 : 0][bi][k], E->stream));
+    CK(cudaMemcpyAsync(E->h_vout, E->d_vout, (size_t)nb * RMAX * sizeof(int), cudaMemcpyDeviceToHost, E->stream));
+    CK(cudaMemcpyAsync(E->h_acc, E->d_acc, nb * sizeof(int), cudaMemcpyDeviceToHost, E->stream));
+    CK(cudaStreamSynchronize(E->stream));
+    const int na = std::min(n, nb);
+    int reach[RMAX] = {0}, hit[RMAX] = {0};
+    for (int b = 0; b < nb; ++b) {
+        const int a = E->h_acc[b];
+        out_cnt[b] = a + 1;
+        for (int i = 0; i <= a; ++i) out_tok[b * RMAX + i] = E->h_vout[b * RMAX + i];
+        if (b < na)
+            for (int j = 0; j < k && j <= a; ++j) { reach[j]++; hit[j] += (a > j); }
+    }
+    for (int j = 0; j < k; ++j)
+        if (reach[j]) {
+            const float w = std::min(0.5f, 0.02f * reach[j]);
+            E->alpha[j] = (1.f - w) * E->alpha[j] + w * ((float)hit[j] / reach[j]);
+        }
+    E->spec_rounds++;
+    for (int b = 0; b < na; ++b) E->spec_tokens += out_cnt[b];
+    return 0;
+}
+
+// Info: has_mtp, last k, acceptance estimates (alpha[0..3]), plan (best k) per bucket size.
+int q35_spec_info(void* h, float* alpha, int* last_k) {
+    Engine* E = (Engine*)h;
+    if (alpha) for (int j = 0; j < RMAX - 1; ++j) alpha[j] = E->alpha[j];
+    if (last_k) *last_k = E->last_k;
+    return E->has_mtp ? 1 : 0;
+}
+
 // Process prompt tokens [start_pos, start_pos + n) of one slot in chunks of 64 rows.
 // Returns the greedy next token after the last prompt token.
 int q35_prefill_ex(void* h, int slot, const int* tokens, int n, int start_pos, float* logits_out) {
@@ -1468,6 +2025,26 @@ int q35_prefill_ex(void* h, int slot, const int* tokens, int n, int start_pos, f
                                cudaMemcpyDeviceToHost, E->stream));
         if (off + cnt >= n)
             CK(cudaMemcpyAsync(ho, E->d_out + cnt - 1, sizeof(int), cudaMemcpyDeviceToHost, E->stream));
+        if (E->has_mtp) {
+            // draft-head KV over the prompt: row i = (token i+1, hidden i); the last prompt row waits for the
+            // first decode token and is done by the first speculative round (hidden kept in vhid row 0).
+            int* mt_ = E->h_pbuf + 3 * PRE_ROWS;
+            int* mp_ = E->h_pbuf + 4 * PRE_ROWS;
+            for (int i = 0; i < cnt; ++i) {
+                const int g = off + i;
+                mt_[i] = g + 1 < n ? tokens[g + 1] : 0;
+                mp_[i] = g + 1 < n ? start_pos + g : -1;
+            }
+            CK(cudaMemcpyAsync(E->d_phid, E->X4, (size_t)cnt * HID * 2, cudaMemcpyDeviceToDevice, E->stream));
+            CK(cudaMemcpyAsync(E->d_mtok, mt_, cnt * sizeof(int), cudaMemcpyHostToDevice, E->stream));
+            CK(cudaMemcpyAsync(E->d_mpos, mp_, cnt * sizeof(int), cudaMemcpyHostToDevice, E->stream));
+            enqueue_mtp(*E, E->d_mtok, E->d_phid, nullptr, E->d_mpos, cnt, (cnt + 15) / 16, slot, 1, false);
+            if (off + cnt >= n) {
+                CK(cudaMemcpyAsync(E->d_vhid + (size_t)slot * RMAX * HID, E->d_phid + (size_t)(cnt - 1) * HID,
+                                   HID * 2, cudaMemcpyDeviceToDevice, E->stream));
+                CK(cudaMemsetAsync(E->d_acc + slot, 0, sizeof(int), E->stream));
+            }
+        }
     }
     CK(cudaStreamSynchronize(E->stream));
     return ho[0];
