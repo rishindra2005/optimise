@@ -17,6 +17,8 @@ class Engine:
         ip = np.ctypeslib.ndpointer(dtype=np.int32, flags="C")
         L.q35_step.argtypes = [ctypes.c_void_p, ip, ip, ip]
         L.q35_step_debug.argtypes = [ctypes.c_void_p, ip, ip, ip, ctypes.c_void_p]
+        L.q35_prefill.restype = ctypes.c_int
+        L.q35_prefill.argtypes = [ctypes.c_void_p, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int]
         L.q35_bench.restype = ctypes.c_float
         L.q35_bench.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.q35_vram.restype = ctypes.c_size_t
@@ -36,6 +38,14 @@ class Engine:
         o = np.zeros(self.B, dtype=np.int32)
         self.lib.q35_step(self.h, t, p, o)
         return o
+
+    def prefill(self, slot, tokens, start_pos=0):
+        """Run prompt tokens through one slot; returns greedy next token."""
+        t = np.ascontiguousarray(tokens, dtype=np.int32)
+        r = self.lib.q35_prefill(self.h, slot, t, len(t), start_pos)
+        if r < 0:
+            raise ValueError("prefill failed (slot/ctx range)")
+        return r
 
     def step_debug(self, toks, pos):
         t = np.ascontiguousarray(toks, dtype=np.int32)
