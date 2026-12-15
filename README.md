@@ -133,7 +133,7 @@ tools/v2/          engine.py (ctypes wrapper), convert_gguf.py, convert_mtp.py, 
 server/            v2_server.py (OpenAI-compatible, continuous batching)
 data/eval/         GSM8K / MMLU results (per-question outputs) for the engine and Ollama
 docs/              ARCHITECTURE.md
-src/, benchmarks/, tools/ (top level), CAMPAIGN_*.md   legacy v1 engine and micro-benchmarks
+src/, benchmarks/, tools/ (top level)   legacy v1 engine and micro-benchmarks
 ```
 
 ## Legacy v1 engine
@@ -142,8 +142,7 @@ The earlier engine is kept for reference:
 - engine: `src/qwen35_sm89_engine.cu` and its `.cuh` kernels;
 - micro-benchmarks: `benchmarks/`;
 - tools: the top-level `tools/` scripts;
-- build: the `Makefile`;
-- campaign notes: `CAMPAIGN_*.md`.
+- build: the `Makefile`.
 
 Its throughput figures (for example 3,914 tok/s MTP at B=32) were measured on synthetic or
 repacked weights. It does not produce correct text on the real checkpoint, which is why v2 was

@@ -57,3 +57,6 @@ tools/*
 *~
 .DS_Store
 scratch/
+
+# Internal planning notes (not part of the project)
+CAMPAIGN_*_SHARED_BOARD.md
