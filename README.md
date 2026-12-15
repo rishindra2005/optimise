@@ -6,6 +6,7 @@ output distribution to KL 6e-5. On an 8 GB RTX 4070 Laptop it reaches **1,100 to
 concurrent sequences** and **91 tok/s for a single user**, using speculative decoding with the
 model's own MTP head.
 
+- **Converted weights + prebuilt library on Hugging Face:** [risheendra/Qwen3.5-9B-sm89-engine](https://huggingface.co/risheendra/Qwen3.5-9B-sm89-engine)
 - **Architecture, techniques, divergence and every chart:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **Engine:** [`src/v2/qwen35_v2.cu`](src/v2/qwen35_v2.cu) (C API in [`src/v2/qwen35_v2.h`](src/v2/qwen35_v2.h))
 - **Python wrapper, converters, evals:** [`tools/v2/`](tools/v2)
@@ -81,6 +82,7 @@ Requirements:
 ```bash
 # 1. weights -> data/v2/  (paths are set at the top of each script)
 python tools/v2/convert_gguf.py          # exact GGUF repack (weights.bin, embed_bf16.bin)
+#    or download them: hf download risheendra/Qwen3.5-9B-sm89-engine --include "data/v2/*" --local-dir .
 python tools/v2/convert_mtp.py           # MTP draft head, 4-bit (mtp.bin); MTP_BITS=6 for 6-bit
 
 # 2. build
