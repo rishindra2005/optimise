@@ -64,6 +64,29 @@ def quant_q6(w):
     return q, sc, d
 
 
+def quant_q4(w):
+    """w [N,K] -> 4-bit asymmetric (q 0..15, sc u8 [N,K/32], m u8 [N,K/32], d fp16, dmin fp16 [N,K/256]),
+    w ~ d*sc*q - dmin*m (the engine's Q4 format; 8-bit sub-scales, finer than Q4_K's 6-bit)."""
+    N, K = w.shape
+    g = w.reshape(N, K // 32, 32)
+    mn = np.minimum(g.min(-1), 0.0)
+    mx = g.max(-1)
+    s = np.maximum(mx - mn, 1e-12) / 15.0
+    d = (s.reshape(N, K // 256, 8).max(-1) / 255.0).astype(np.float16)
+    dmin = ((-mn).reshape(N, K // 256, 8).max(-1) / 255.0).astype(np.float16)
+    df = np.maximum(np.repeat(d.astype(np.float32), 8, 1), 1e-12)
+    dmf = np.maximum(np.repeat(dmin.astype(np.float32), 8, 1), 1e-12)
+    sc = np.clip(np.ceil(s / df), 1, 255).astype(np.uint8)          # ceil: keep the range covered
+    m = np.clip(np.round(-mn / dmf), 0, 255).astype(np.uint8)
+    step = sc.astype(np.float32) * np.repeat(d.astype(np.float32), 8, 1)
+    off = m.astype(np.float32) * np.repeat(dmin.astype(np.float32), 8, 1)
+    q = np.clip(np.round((g + off[..., None]) / np.maximum(step, 1e-20)[..., None]), 0, 15).astype(np.uint8)
+    return q.reshape(N, K), sc, m, d, dmin
+
+
+BITS = int(os.environ.get("MTP_BITS", 4))
+
+
 def main():
     from safetensors import safe_open
     from huggingface_hub import snapshot_download
@@ -87,7 +110,7 @@ def main():
         "M.down": [a + "mlp.down_proj.weight"],
     }
     for name, keys in mats.items():
-        parts = [(6, quant_q6(g(k))) for k in keys]
+        parts = [(6, quant_q6(g(k))) if BITS == 6 else (4, quant_q4(g(k))) for k in keys]
         w.add_matrix(name, parts)
         print(name, [g(k).shape for k in keys], flush=True)
     norms = {"M.norm_e": "mtp.pre_fc_norm_embedding.weight", "M.norm_h": "mtp.pre_fc_norm_hidden.weight",
@@ -105,7 +128,13 @@ def main():
     assert t.tensor_type == gguf.GGMLQuantizationType.Q6_K
     K = int(t.shape[0])
     rows = np.ascontiguousarray(np.asarray(t.data).reshape(int(t.shape[1]), -1)[sel])
-    w.add_matrix("M.lm", [(6, q6k_parts(rows, len(sel), K))])
+    if BITS == 6:
+        w.add_matrix("M.lm", [(6, q6k_parts(rows, len(sel), K))])
+    else:  # 4-bit draft head: requantize the (dequantized) Q6_K rows
+        q, sc, dd = q6k_parts(rows, len(sel), K)
+        wf = (q.astype(np.float32) - 32.0) * np.repeat(sc.astype(np.float32), 16, 1) \
+            * np.repeat(dd.astype(np.float32), 256, 1)
+        w.add_matrix("M.lm", [(4, quant_q4(wf))])
     w.add("M.lm_map", sel)
     print("draft vocab", len(sel))
     w.close(os.path.join(OUT_DIR, "mtp_index.txt"))

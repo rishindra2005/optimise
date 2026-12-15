@@ -2,7 +2,7 @@
 """
 Teacher-forced output-distribution comparison on WikiText-2 (test).
 
-  python tools/v2/eval_kl.py dump <source>      # source: engine | conv | gguf | hf
+  python tools/v2/eval_kl.py dump <source>      # source: engine[_bf16|_fp8|_int8] | conv | gguf | hf
   python tools/v2/eval_kl.py compare <ref> <a> [<b> ...]
 
 dump    : runs the source over the first NTOK tokens (one sequence) and saves next-token
@@ -197,7 +197,9 @@ def dump(source):
     out = np.lib.format.open_memmap(os.path.join(EVAL_DIR, f"{source}.npy"), mode="w+", dtype=np.float16,
                                     shape=(len(toks), V))
     t0 = time.time()
-    if source == "engine":
+    if source.startswith("engine"):  # engine, engine_bf16, engine_fp8, engine_int8 (KV cache format)
+        if "_" in source:
+            os.environ["Q35_KV"] = source.split("_", 1)[1]
         from engine import Engine
         E = Engine(B=1, ctx=len(toks) + 8)
         E.reset(0)

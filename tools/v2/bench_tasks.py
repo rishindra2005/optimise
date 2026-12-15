@@ -72,15 +72,16 @@ def run_engine(ts):
     gen = 0
     t0 = time.time()
     enc = {}
-    reserved = [0] * B          # worst-case KV tokens per slot (prompt + max_new), rounded to pages
-    budget = E.kv_total()
+    reserved = [0] * B          # worst-case KV tokens per slot (prompt + max_new + draft rows), rounded to pages
+    budget = E.kv_total() - B * 16   # idle slots sit at position 0 and hold one page each
     page = lambda n: -(-n // 16) * 16
+    spec = os.environ.get("SPEC", "0") == "1"
     while q or any(s is not None for s in slots):
         for b in range(B):
             if slots[b] is None and q:
                 i = q[0]
                 ids = enc.setdefault(i, tok.encode(ts[i]["prompt"]))
-                need = page(min(1024, len(ids) + ts[i]["max_new"]))
+                need = page(min(1024, len(ids) + ts[i]["max_new"]) + 4)
                 if sum(reserved) + need > budget:
                     break  # wait for running requests to free KV pages
                 q.popleft()
@@ -89,21 +90,30 @@ def run_engine(ts):
                 E.prefill(b, ids[:-1], 0)
                 cur[b], pos[b] = ids[-1], len(ids) - 1
                 slots[b] = (i, [])
-        nxt = E.step(cur, pos)
-        for b in range(B):
+        n = max([b + 1 for b in range(B) if slots[b] is not None] or [1])
+        emitted = E.spec_step(cur, pos, n) if spec else [[t] for t in E.step(cur, pos, n)]
+        for b in range(n):
             if slots[b] is None:
                 continue
             i, o = slots[b]
-            t = int(nxt[b])
-            if t not in EOS:
+            done = False
+            for t in emitted[b]:
+                t = int(t)
+                if t in EOS:
+                    done = True
+                    break
                 o.append(t)
                 gen += 1
-            if t in EOS or len(o) >= ts[i]["max_new"] or pos[b] + 1 >= 1024:
+                cur[b], pos[b] = t, pos[b] + 1
+                if len(o) >= ts[i]["max_new"] or pos[b] + 1 >= 1024:
+                    done = True
+                    break
+            if done:
                 outs[i] = tok.decode(o)
                 slots[b] = None
                 reserved[b] = 0
-            else:
-                cur[b], pos[b] = t, pos[b] + 1
+                E.reset(b)
+                cur[b], pos[b] = 0, 0
     dt = time.time() - t0
     E.close()
     return [outs[i] for i in range(len(ts))], {"seconds": dt, "generated_tokens": gen}
@@ -129,8 +139,8 @@ def run_ollama(ts):
     return outs, {"seconds": dt, "generated_tokens": gen}
 
 
-def report():
-    res = {b: json.load(open(f"data/eval/results_{b}.json")) for b in ("engine", "ollama")
+def report(names=("engine", "ollama")):
+    res = {b: json.load(open(f"data/eval/results_{b}.json")) for b in names
            if os.path.exists(f"data/eval/results_{b}.json")}
     for task in ("gsm8k", "mmlu"):
         rows = {b: {x["id"]: x for x in r["items"] if x["task"] == task} for b, r in res.items()}
@@ -140,7 +150,7 @@ def report():
             ok = sum(xs[i]["correct"] for i in common)
             line.append(f"{b}: {100 * ok / max(1, len(common)):5.1f}% ({ok}/{len(common)})")
         if len(rows) == 2 and common:
-            e, o = rows["engine"], rows["ollama"]
+            e, o = (rows[b] for b in res)
             same_pred = sum(e[i]["pred"] == o[i]["pred"] for i in common) / len(common)
             same_text = sum(e[i]["output"].strip() == o[i]["output"].strip() for i in common) / len(common)
             line.append(f"same answer: {100 * same_pred:.1f}%  identical text: {100 * same_text:.1f}%")
@@ -153,7 +163,7 @@ def report():
 if __name__ == "__main__":
     backend = sys.argv[1]
     if backend == "report":
-        report()
+        report(tuple(sys.argv[2:4]) if len(sys.argv) >= 4 else ("engine", "ollama"))
         sys.exit()
     ts = tasks()
     outs, stats = (run_engine if backend == "engine" else run_ollama)(ts)
@@ -161,5 +171,6 @@ if __name__ == "__main__":
     for t, o in zip(ts, outs):
         pred, ok = grade(t, o)
         items.append({"task": t["task"], "id": t["id"], "gold": t["gold"], "pred": pred, "correct": ok, "output": o})
-    json.dump({"stats": stats, "items": items}, open(f"data/eval/results_{backend}.json", "w"), indent=1)
-    report()
+    name = backend + (f"_{os.environ['RESULT_TAG']}" if os.environ.get("RESULT_TAG") else "")
+    json.dump({"stats": stats, "items": items}, open(f"data/eval/results_{name}.json", "w"), indent=1)
+    report(("engine", name) if name != "engine" else ("engine", "ollama"))

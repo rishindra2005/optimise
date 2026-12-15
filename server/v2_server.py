@@ -10,16 +10,17 @@ One scheduler thread owns the engine. Each iteration it
 Sampling: temperature / top_p / top_k / seed per request (temperature 0 = greedy). Parameters left
 out default to Qwen's recommended non-thinking settings (temperature 0.7, top_p 0.8, top_k 20).
 
-KV cache: one shared paged pool sized to free VRAM (~19k tokens at B=32). A request is admitted only when
-its worst case (prompt + max_tokens) fits in the unreserved part of the pool, so running requests never
-run out of KV pages; per-request context is capped at Q35_CTX.
+KV cache: one shared paged pool (8-bit by default, Q35_KV=bf16 for exact) sized to free VRAM. A request is
+admitted only when its worst case (prompt + max_tokens) fits in the unreserved part of the pool, so running
+requests never run out of KV pages; per-request context is capped at Q35_CTX.
 
 Run:  .venv/bin/python server/v2_server.py            (env: Q35_B=16 Q35_CTX=4096 Q35_MTP=1 PORT=8010)
 
-Profiles (RTX 4070 Laptop 8 GB):
-  default  Q35_B=16 (MTP on)    ~2x faster per user at low load, ~760 tok/s at 16 users, ~18k KV tokens
-  batch    Q35_B=32 Q35_MTP=0   highest throughput with long contexts: ~860 tok/s at 32 users, ~23k KV tokens
-  short    Q35_B=32 (MTP on)    >1000 tok/s engine-side, but only ~5k KV tokens shared by all requests
+Profiles (RTX 4070 Laptop 8 GB, int8 KV; KV tokens are shared by all running requests):
+  default  Q35_B=16 (MTP on)    ~85 tok/s for one user, ~770 tok/s at 16 users, ~34k KV tokens
+  short    Q35_B=32 (MTP on)    ~940 tok/s at 32 users (256-token replies), ~10k KV tokens
+  long     Q35_B=32 Q35_MTP=0   ~38k KV tokens for many long conversations, ~860 tok/s at 32 users
+  1 user   Q35_B=1              ~90 tok/s, up to 60k context (88k with Q35_MTP=0)
 """
 import asyncio
 import json
